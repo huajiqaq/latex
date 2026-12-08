@@ -23,7 +23,14 @@ def package(repository, output):
         component = data["component"]
         if component["version"] != VERSION or component["group"] != "io.github.huarangmeng":
             raise ValueError(f"Unexpected publication identity: {path}")
-        published[component["module"]] = path.parent
+        artifact = path.parent.parent.name
+        owner = component["module"]
+        if owner not in MODULES or not (artifact == owner or artifact.startswith(owner + "-")):
+            raise ValueError(f"Publication path does not match its component owner: {path}")
+        if artifact in published:
+            raise ValueError(f"Duplicate publication: {artifact}")
+        # Platform metadata may point back to the root component; its Maven path owns the coordinates.
+        published[artifact] = path.parent
         if not list(path.parent.glob("*.pom")):
             raise ValueError(f"Missing POM: {path}")
         for variant in data["variants"]:

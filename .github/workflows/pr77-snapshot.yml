@@ -89,6 +89,14 @@ jobs:
             --notes-file "$RUNNER_TEMP/pr77-snapshot-notes.md" \
             source/build/pr77-snapshot/assets/*
 
+      - name: Preserve unpublished Maven output for failed-job diagnosis
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr77-ca1f3c5-unpublished-maven
+          path: source/build/pr77-snapshot/maven/**
+          retention-days: 7
+
       - name: Preserve validation assets and publication metadata
         if: always()
         uses: actions/upload-artifact@v7
