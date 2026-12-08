@@ -1,0 +1,26 @@
+import org.gradle.api.publish.PublishingExtension
+import org.gradle.plugins.signing.Sign
+import org.gradle.plugins.signing.SigningExtension
+
+// Fork-only test repository. Never applied by the upstream release workflow.
+def expectedVersion = '0.0.0-pr77-ca1f3c5-SNAPSHOT'
+def modules = [':latex-base', ':latex-parser', ':latex-renderer', ':latex-fonts-katex', ':latex-fonts-opentype']
+gradle.beforeProject { p ->
+    if (p.path in modules) {
+        p.plugins.withId('maven-publish') {
+            p.afterEvaluate {
+                if (p.providers.gradleProperty('VERSION').orNull != expectedVersion) {
+                    throw new GradleException('This isolated publisher accepts only the pinned PR 77 snapshot')
+                }
+                def destination = p.rootProject.layout.buildDirectory.dir('pr77-snapshot/maven').get().asFile
+                p.extensions.getByType(PublishingExtension).repositories.maven {
+                    name = 'Pr77Snapshot'
+                    url = destination.toURI()
+                }
+                // Unsigned test assets; the normal Central release/signing configuration is unchanged.
+                p.extensions.getByType(SigningExtension).required = false
+                p.tasks.withType(Sign).configureEach { enabled = false }
+            }
+        }
+    }
+}

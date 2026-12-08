@@ -1,0 +1,100 @@
+name: PR 77 pinned test snapshot
+
+on:
+  push:
+    branches: [validation/pr77-snapshot-ca1f3c5]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pr77-ca1f3c5-snapshot
+  cancel-in-progress: false
+
+jobs:
+  snapshot:
+    if: github.repository == 'huajiqaq/latex'
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      SOURCE_SHA: ca1f3c5c26d6298ade17bb7b74079aefed4da011
+      SNAPSHOT_VERSION: 0.0.0-pr77-ca1f3c5-SNAPSHOT
+    steps:
+      - name: Check out fork-only publishing tools
+        uses: actions/checkout@v6
+        with:
+          path: tools
+          persist-credentials: false
+
+      - name: Check out the exact unmodified PR source
+        uses: actions/checkout@v6
+        with:
+          ref: ca1f3c5c26d6298ade17bb7b74079aefed4da011
+          path: source
+          persist-credentials: false
+
+      - name: Confirm source identity and Apple Silicon host
+        working-directory: source
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git status --porcelain)"
+          test "$(uname -m)" = arm64
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: zulu
+          java-version: 21
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+
+      - name: Publish all supported variants into an isolated Maven directory
+        working-directory: source
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-configuration-cache --console=plain --max-workers=2 \
+            -I ../tools/.github/scripts/pr77-snapshot.init.gradle \
+            -PVERSION="$SNAPSHOT_VERSION" \
+            :latex-base:publishAllPublicationsToPr77SnapshotRepository \
+            :latex-parser:publishAllPublicationsToPr77SnapshotRepository \
+            :latex-renderer:publishAllPublicationsToPr77SnapshotRepository \
+            :latex-fonts-katex:publishAllPublicationsToPr77SnapshotRepository \
+            :latex-fonts-opentype:publishAllPublicationsToPr77SnapshotRepository
+
+      - name: Validate metadata, target artifacts and test-resource isolation
+        run: |
+          python3 -I tools/.github/scripts/package-pr77-snapshot.py \
+            source/build/pr77-snapshot/maven source/build/pr77-snapshot/assets
+
+      - name: Publish an explicitly unsigned test prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s\n' \
+            "Pinned test snapshot of LaTeX PR #77, source commit $SOURCE_SHA." \
+            "Version: $SNAPSHOT_VERSION. Unsigned; not a Maven Central release." \
+            'Verify SHA256SUMS, extract the ZIP, and use its maven directory as an isolated Maven repository.' \
+            'The five modules include Android, JVM, JS/Wasm and supported Apple Native variants.' \
+            'snapshot.json is an external provenance receipt, not a runtime library resource.' \
+            > "$RUNNER_TEMP/pr77-snapshot-notes.md"
+          gh release create pr77-ca1f3c5-snapshot \
+            --repo huajiqaq/latex --target "$SOURCE_SHA" --prerelease \
+            --title 'PR 77 test snapshot ca1f3c5' \
+            --notes-file "$RUNNER_TEMP/pr77-snapshot-notes.md" \
+            source/build/pr77-snapshot/assets/*
+
+      - name: Preserve validation assets and publication metadata
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr77-ca1f3c5-snapshot-publications
+          path: |
+            source/build/pr77-snapshot/assets/**
+            source/**/build/publications/**
+          retention-days: 14
