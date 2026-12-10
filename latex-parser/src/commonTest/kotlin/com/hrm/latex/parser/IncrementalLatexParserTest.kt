@@ -23,10 +23,13 @@
 package com.hrm.latex.parser
 
 import com.hrm.latex.parser.model.LatexNode
+import com.hrm.latex.parser.model.SourceRange
+import com.hrm.latex.parser.visitor.MathMLVisitor
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class IncrementalLatexParserTest {
@@ -105,6 +108,22 @@ class IncrementalLatexParserTest {
 
         // 内容不变，结果应该相同
         assertEquals(doc1.children.size, doc2.children.size)
+    }
+
+    @Test
+    fun editsToMathcodesAndPairedDefinitionsReparseFollowingUses() {
+        val parser = IncrementalLatexParser()
+        val source = """\mathcode`+="302B a+b\DeclarePairedDelimiterX{\pair}[2]{(}{)}{#1,#2}\pair*{x}{y}"""
+        parser.setInput(source)
+        val edited = source.replace("302B", "202B").replace("#1,#2", "#1;#2")
+        parser.setInput(edited)
+        assertEquals(LatexParser().parse(edited), parser.getCurrentDocument())
+        assertTrue(parser.getCurrentDocument().children.any {
+            it is LatexNode.MathClass && it.atomClass == LatexNode.MathClass.AtomClass.BIN
+        })
+        assertTrue(parser.getCurrentDocument().children.any {
+            it is LatexNode.Delimited && it.content.any { child -> child is LatexNode.Text && child.content == ";" }
+        })
     }
 
     // ========== 容错：不完整输入 ==========
@@ -425,6 +444,312 @@ class IncrementalLatexParserTest {
         assertTrue(doc.children.any { it is LatexNode.Fraction })
     }
 
+    @Test
+    fun contextualFormulasKeepTheSameAstWhenStreamedOrEdited() {
+        val cases = listOf(
+            """a \bmod b""", """a\space b""", """1 \over x""", """\int\limits_2^2""",
+            """x_1 + \dots + x_n""", """x + \verb|y| + z""", "a%comment\nb",
+            """\href {https://example.org/a%20b?x=${'$'}v#top}{\alpha}""",
+        )
+        val batch = LatexParser()
+        for (source in cases) {
+            val expected = batch.parse(source)
+            for (size in listOf(1, 2, 3, 5, 8)) {
+                val incremental = IncrementalLatexParser()
+                source.chunked(size).forEach(incremental::append)
+                assertEquals(expected, incremental.getCurrentDocument(), "$source / $size")
+                assertEquals(expected, incremental.getPreviewDocument(), "预览 $source / $size")
+            }
+        }
+        for ((before, after) in listOf(
+            """1 + x""" to """1 \over x""",
+            """\int\limits_2^2""" to """\int\nolimits_2^2""",
+            """a \bm{x} b""" to """a \bmod b""",
+            "a%old\nb" to "a%new b\nc",
+            """\href{x%20y}{z}""" to """\href{x%2Fy}{z}""",
+            """x + \dots + y""" to """x + \dots y""",
+        )) {
+            val incremental = IncrementalLatexParser()
+            incremental.setInput(before)
+            incremental.setInput(after)
+            assertEquals(batch.parse(after), incremental.getCurrentDocument(), "$before → $after")
+        }
+    }
+
+    @Test
+    fun unchangedExpressionsAreReusedAcrossAppendAndSameLengthEdit() {
+        val incremental = IncrementalLatexParser()
+        incremental.append("""a + \frac{1}{2} + z""")
+        val fraction = incremental.getCurrentDocument().children.filterIsInstance<LatexNode.Fraction>().single()
+
+        incremental.append(" + x")
+        assertSame(fraction, incremental.getCurrentDocument().children.filterIsInstance<LatexNode.Fraction>().single())
+
+        val replaced = """b + \frac{1}{2} + z + x"""
+        incremental.setInput(replaced)
+        val edited = incremental.getCurrentDocument()
+        assertEquals(LatexParser().parse(replaced), edited)
+        assertSame(fraction, edited.children.filterIsInstance<LatexNode.Fraction>().single())
+    }
+
+    @Test
+    fun currentDocumentUsesBatchRecoveryWhilePreviewStaysStable() {
+        val incremental = IncrementalLatexParser()
+        incremental.append("x+y")
+        val previous = incremental.getPreviewDocument()
+        val incomplete = "x+y+\\frac{a"
+        incremental.setInput(incomplete)
+        assertEquals(previous, incremental.getPreviewDocument())
+        assertEquals(LatexParser().parse(incomplete), incremental.getCurrentDocument())
+        incremental.append("}{b}")
+        assertEquals(LatexParser().parse(incomplete + "}{b}"), incremental.getCurrentDocument())
+        assertEquals(incremental.getCurrentDocument(), incremental.getPreviewDocument())
+    }
+
+    @Test
+    fun progressivePreviewRendersEachPartOfTheQuadraticFormulaWhileItArrives() {
+        val parser = IncrementalLatexParser(IncrementalLatexParser.PreviewMode.PROGRESSIVE)
+        val batch = LatexParser()
+        val formula = """x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}"""
+        val radicandStart = formula.indexOf("b^")
+        val denominatorStart = formula.indexOf("2a")
+        formula.forEachIndexed { index, char ->
+            parser.append(char.toString())
+            val source = formula.take(index + 1)
+            val preview = parser.getPreviewDocument()
+            val mathMl = MathMLVisitor.convert(preview)
+
+            assertEquals(batch.parse(source), parser.getCurrentDocument(), source)
+            assertFalse(preview.fold(false) { found, node -> found || node is LatexNode.Command || node is LatexNode.Error }, source)
+            if (index >= formula.indexOf("-b") + 1) {
+                val fraction = preview.children.filterIsInstance<LatexNode.Fraction>().single()
+                assertTrue(MathMLVisitor.convert(fraction.numerator).contains("<mi>b</mi>"), source)
+            }
+            if (index >= radicandStart) {
+                assertTrue(mathMl.contains("<msqrt>"), source)
+            }
+            if (index >= denominatorStart) {
+                val fraction = preview.children.filterIsInstance<LatexNode.Fraction>().single()
+                assertTrue(MathMLVisitor.convert(fraction.denominator).contains("<mn>2</mn>"), source)
+            }
+        }
+        assertEquals(batch.parse(formula), parser.getPreviewDocument())
+        assertEquals(1f, parser.getProgress())
+    }
+
+    @Test
+    fun progressivePreviewHidesOnlyAnExtendableTrailingCommand() {
+        val parser = IncrementalLatexParser(IncrementalLatexParser.PreviewMode.PROGRESSIVE)
+        val batch = LatexParser()
+        for ((input, prefix) in listOf(
+            "x+\\" to "x+",
+            """x+\fra""" to "x+",
+            """y+\fra""" to "y+",
+            """y+\begin{mat""" to "y+",
+            """\def\myword{a}y+\myw""" to """\def\myword{a}y+""",
+        )) {
+            parser.setInput(input)
+            assertEquals(batch.parse(input), parser.getCurrentDocument(), input)
+            assertEquals(batch.parse(prefix).children, parser.getPreviewDocument().children, input)
+            assertEquals(input.removePrefix(prefix), parser.getUnparsedContent())
+        }
+        for (input in listOf("""y+\fra """, """y+\fraq""", """\def\bad{\fra}y+\bad""")) {
+            parser.setInput(input)
+            val current = batch.parse(input)
+            assertTrue(current.children.any { it is LatexNode.Command }, input)
+            assertEquals(current, parser.getPreviewDocument(), input)
+        }
+        for (input in listOf("""y+\pi""", """y+\theta""", """y+\to""")) {
+            parser.setInput(input)
+            assertEquals(batch.parse(input), parser.getPreviewDocument(), input)
+        }
+    }
+
+    @Test
+    fun progressivePreviewUsesGrammarRecoveryBeforeStructuresClose() {
+        val batch = LatexParser()
+        for ((input, fragment) in listOf(
+            """a+\sqrt[3""" to "<mroot>",
+            """a+\left(x""" to "<mi>x</mi>",
+            """a+\begin{matrix}x&y""" to "<mtable",
+            "a+\$x^2" to "<msup",
+        )) {
+            val parser = IncrementalLatexParser(IncrementalLatexParser.PreviewMode.PROGRESSIVE)
+            parser.setInput(input)
+            val preview = parser.getPreviewDocument()
+            assertEquals(batch.parse(input), preview, input)
+            assertTrue(MathMLVisitor.convert(preview).contains(fragment), input)
+        }
+    }
+
+    @Test
+    fun previewWaitsForTheClosingSyntaxRecognizedByTheParser() {
+        val batch = LatexParser()
+        val incompleteInputs = listOf(
+            """\left(x""" to """\right)""",
+            """\left(x\right""" to ")",
+            """\big""" to "(",
+            """\frac{1}""" to "{2}",
+            "x^" to "2",
+            "x_" to "1",
+            """\sqrt[3""" to "]{x}",
+            """\sqrt[3]""" to "{x}",
+            """\xrightarrow[below""" to "]{above}",
+            """\smash[t""" to "]{x}",
+            """\tensor{T}{^x""" to "}",
+            """\indices{_i""" to "}",
+            """\ce""" to "{H2O}",
+            """\ce{H2""" to "O}",
+            """\ce{A ->[heat""" to "] B}",
+            """\begingroup x""" to """\endgroup""",
+            """\ifdefined\alpha x""" to """\fi""",
+            """\begin{matrix}\begin{matrix}x\end{matrix}""" to """\end{matrix}""",
+            """\begin{matrix""" to """}x\end{matrix}""",
+            "\\def\\f#1{#1}\\f{x" to "}",
+            """\def\f#1{#1}\f""" to "{x}",
+            "\$x" to "\$",
+            "\$\$x" to "\$\$",
+            """\verb""" to "|a|",
+            """\verb*|a b""" to "|",
+            "\\" to "alpha",
+        )
+        for ((incomplete, closer) in incompleteInputs) {
+            val parser = IncrementalLatexParser()
+            parser.setInput("a+")
+            val previous = parser.getPreviewDocument()
+            val input = "a+$incomplete"
+            parser.setInput(input)
+            assertEquals(batch.parse(input), parser.getCurrentDocument(), input)
+            assertSame(previous, parser.getPreviewDocument(), input)
+
+            parser.append(closer)
+            val complete = input + closer
+            assertEquals(batch.parse(complete), parser.getPreviewDocument(), complete)
+        }
+    }
+
+    @Test
+    fun previewCanUseAClosedPrefixFromTheFirstIncompleteInput() {
+        val parser = IncrementalLatexParser()
+        val prefix = "a+"
+        val openDelimiter = """\left(x"""
+        parser.append(prefix + openDelimiter)
+        assertEquals(LatexParser().parse(prefix), parser.getPreviewDocument())
+        assertEquals(openDelimiter, parser.getUnparsedContent())
+    }
+
+    @Test
+    fun previewDoesNotCountBracesUsedAsDelimiters() {
+        val parser = IncrementalLatexParser()
+        val complete = """a+\left{x\right."""
+        parser.setInput("a")
+        parser.setInput(complete)
+        assertEquals(LatexParser().parse(complete), parser.getPreviewDocument())
+    }
+
+    @Test
+    fun previewRecognizesClosersExpandedFromMacroDefinitions() {
+        val batch = LatexParser()
+        for (source in listOf(
+            """\def\finish{\end{matrix}}\begin{matrix}x\finish""",
+            """\newcommand{\finish}[1][\end{matrix}]{#1}\begin{matrix}x\finish+z""",
+            """\def\finish{]}\sqrt[3\finish{x}""",
+            "\\def\\shift{\$}\\shift x\\shift",
+        )) {
+            val parser = IncrementalLatexParser()
+            parser.setInput("a")
+            val result = batch.parseWithDiagnostics(source)
+            assertTrue(result.errors.isEmpty(), result.errors.toString())
+            parser.setInput(source)
+            assertEquals(result.document, parser.getPreviewDocument(), source)
+        }
+    }
+
+    @Test
+    fun openEnvironmentKeepsItsPreviewWhileCurrentAstChecksTheDepthLimit() {
+        val parser = IncrementalLatexParser()
+        parser.setInput("a")
+        val preview = parser.getPreviewDocument()
+        val open = """\begin{matrix}""" + "{".repeat(300) + "x" + "}".repeat(300)
+        parser.setInput(open)
+        assertSame(preview, parser.getPreviewDocument())
+        assertEquals(LatexParser().parse(open), parser.getCurrentDocument())
+        assertTrue(parser.getCurrentDocument().children.single() is LatexNode.Error)
+
+        val end = """\end{matrix}"""
+        parser.append(end)
+        assertEquals(LatexParser().parse(open + end), parser.getPreviewDocument())
+    }
+
+    @Test
+    fun editingBeforeAnUnfinishedLiteralDoesNotPublishIt() {
+        val parser = IncrementalLatexParser()
+        val literal = """\verb|a{b"""
+        parser.setInput("x")
+        val previous = parser.getPreviewDocument()
+        parser.setInput("x+$literal")
+        parser.setInput("longer+$literal")
+        val source = "longer+$literal"
+        assertSame(previous, parser.getPreviewDocument())
+        assertEquals(LatexParser().parse(source), parser.getCurrentDocument())
+        parser.append("|")
+        assertEquals(LatexParser().parse("$source|"), parser.getPreviewDocument())
+    }
+
+    @Test
+    fun aDifferentEnvironmentCloserReportsItsRangeAndPreservesThePreview() {
+        val batch = LatexParser()
+        val parser = IncrementalLatexParser()
+        val opening = """a+\begin{matrix}x"""
+        val wrongEnd = """\end{matriX}"""
+        val input = opening + wrongEnd
+        parser.append("a")
+        val preview = parser.getPreviewDocument()
+        parser.setInput(input)
+        val result = batch.parseWithDiagnostics(input)
+        val mismatch = result.errors.single { it.category == ParseDiagnostic.Category.MISMATCHED_ENVIRONMENT }
+        assertEquals(SourceRange(opening.length, input.length), mismatch.range)
+        assertEquals(result.document, parser.getCurrentDocument())
+        assertSame(preview, parser.getPreviewDocument())
+
+        val corrected = opening + """\end{matrix}"""
+        parser.setInput(corrected)
+        assertEquals(batch.parse(corrected), parser.getPreviewDocument())
+    }
+
+    @Test
+    fun unfinishedInnerStructuresLeaveTheOuterCloserAndFollowingContent() {
+        val parser = LatexParser()
+        for (wrapped in listOf(
+            """{\sqrt[3}""",
+            """{\smash[t}""",
+            """{\bbox[red}""",
+            """{\textcolor[rgb}""",
+            """{\left(x}""",
+            "{\$x}",
+            """{\begin{matrix}x}""",
+            """\begingroup x\big\endgroup""",
+            """\begin{matrix}x\left(y\right\end{matrix}""",
+            """\begin{matrix}x\big\end{matrix}""",
+            """\begin{matrix}x\smash[t\end{matrix}""",
+            """\begin{matrix}x\indices{^1\end{matrix}""",
+            """\begin{matrix}x\indices{^\end{matrix}""",
+            """\begin{matrix}x\ce{H2\end{matrix}""",
+            """\begin{matrix}x\ce\end{matrix}""",
+            """\ce{A ->[heat}""",
+            """\ce{H_}""",
+        )) {
+            val result = parser.parse(wrapped + "+z")
+            assertEquals(SourceRange(0, wrapped.length), result.children.first().sourceRange, wrapped)
+            assertEquals("z", (result.children.last() as LatexNode.Text).content, wrapped)
+        }
+        val outer = """\begin{align}\begin{matrix}x\end{align}"""
+        val result = parser.parseWithDiagnostics(outer + "+z")
+        assertEquals(SourceRange(0, outer.length), result.document.children.first().sourceRange)
+        assertEquals("z", (result.document.children.last() as LatexNode.Text).content)
+        assertEquals(1, result.errors.count { it.category == ParseDiagnostic.Category.MISMATCHED_ENVIRONMENT })
+    }
+
     // ========== 核心场景：不完整输入保留旧结果（无异常闪烁） ==========
 
     @Test
@@ -433,14 +758,14 @@ class IncrementalLatexParserTest {
 
         // 第一步：完整输入 x+y → 解析成功
         parser.append("x+y")
-        val doc1 = parser.getCurrentDocument()
+        val doc1 = parser.getPreviewDocument()
         assertTrue(doc1.children.isNotEmpty(), "Complete input should parse")
         val childCount1 = doc1.children.size
 
         // 第二步：追加不完整内容 +\frac{ → 解析失败
         // 期望：保留上次成功的 "x+y" 解析结果，不展示异常
         parser.append("+\\frac{")
-        val doc2 = parser.getCurrentDocument()
+        val doc2 = parser.getPreviewDocument()
         assertEquals(
             childCount1, doc2.children.size,
             "Incomplete input should retain last successful result, not show error"
@@ -453,17 +778,17 @@ class IncrementalLatexParserTest {
 
         // 完整输入 → 成功
         parser.append("x+y")
-        val doc1 = parser.getCurrentDocument()
+        val doc1 = parser.getPreviewDocument()
         assertTrue(doc1.children.isNotEmpty())
 
         // 追加不完整 → 保留旧结果
         parser.append("+\\frac{a")
-        val docMid = parser.getCurrentDocument()
+        val docMid = parser.getPreviewDocument()
         assertNotNull(docMid)
 
         // 补全 → 更新为新结果
         parser.append("}{b}")
-        val doc2 = parser.getCurrentDocument()
+        val doc2 = parser.getPreviewDocument()
         assertTrue(doc2.children.isNotEmpty())
         // 完整输入后应包含 Fraction
         val hasFraction = doc2.children.any { it is LatexNode.Fraction }
@@ -480,7 +805,7 @@ class IncrementalLatexParserTest {
 
         formula.forEach { ch ->
             parser.append(ch.toString())
-            val doc = parser.getCurrentDocument()
+            val doc = parser.getPreviewDocument()
 
             // 核心断言：在整个输入过程中，不应出现包含原始 LaTeX 源码的 Text 节点
             // （如 "\frac{a" 这样的文本）
@@ -505,7 +830,7 @@ class IncrementalLatexParserTest {
         }
 
         // 最终应包含 Fraction
-        val finalDoc = parser.getCurrentDocument()
+        val finalDoc = parser.getPreviewDocument()
         assertTrue(
             finalDoc.children.any { it is LatexNode.Fraction },
             "Final document should contain Fraction"

@@ -24,6 +24,7 @@
 package com.hrm.latex.parser.component
 
 import com.hrm.latex.base.log.HLog
+import com.hrm.latex.parser.ParseDiagnostic
 import com.hrm.latex.parser.model.LatexNode
 import com.hrm.latex.parser.model.SourceRange
 import com.hrm.latex.parser.component.handler.text
@@ -32,7 +33,39 @@ import com.hrm.latex.parser.tokenizer.LatexToken
 internal class EnvironmentParser(private val context: LatexParserContext) {
     private val tokenStream get() = context.tokenStream
 
+    private enum class Kind(vararg val names: String) {
+        MATRIX(
+            "matrix", "pmatrix", "bmatrix", "Bmatrix", "vmatrix", "Vmatrix",
+            "matrix*", "pmatrix*", "bmatrix*", "Bmatrix*", "vmatrix*", "Vmatrix*",
+        ),
+        SMALL_MATRIX("smallmatrix", "smallmatrix*"),
+        ARRAY("array"),
+        SUBARRAY("subarray"),
+        TABULAR("tabular"),
+        ALIGN("align", "aligned", "align*", "gather", "gathered", "gather*", "flalign", "flalign*"),
+        ALIGNAT("alignat", "alignat*", "alignedat"),
+        SPLIT("split"),
+        PROOF("prooftree"),
+        COMMUTATIVE_DIAGRAM("CD"),
+        MULTLINE("multline", "multline*", "multlined"),
+        EQNARRAY("eqnarray", "eqnarray*"),
+        SUBEQUATIONS("subequations"),
+        CASES("cases", "cases*"),
+        DISPLAY_CASES("dcases", "dcases*"),
+        RIGHT_CASES("rcases", "rcases*"),
+        EQUATION("equation", "equation*", "displaymath"),
+        RTL("RTL"),
+        LTR("LTR"),
+    }
+
     companion object {
+        // 环境分发与覆盖检查来自同一份入口表。
+        private val kindsByName = buildMap {
+            for (kind in Kind.entries) for (name in kind.names) put(name, kind)
+        }
+
+        internal fun supportedEnvironments(): Set<String> = kindsByName.keys
+
         private const val TAG = "EnvironmentParser"
         private val ROW_GAP_PATTERN =
             Regex("""([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*(em|ex|mu|pt|mm|cm|in|bp|pc|dd|cc|sp)""")
@@ -50,58 +83,45 @@ internal class EnvironmentParser(private val context: LatexParserContext) {
         val beginToken = tokenStream.advance() as? LatexToken.BeginEnvironment ?: return null
         val envName = beginToken.name
         val startOffset = beginToken.range.start
+        tokenStream.requirePreviewCloser { LatexToken.EndEnvironment(envName) }
 
         HLog.d(TAG) { "解析环境: $envName" }
 
         context.pushScope()
-        val result = try {
-            when (envName) {
-                "matrix", "pmatrix", "bmatrix", "Bmatrix", "vmatrix", "Vmatrix",
-                "matrix*", "pmatrix*", "bmatrix*", "Bmatrix*", "vmatrix*", "Vmatrix*" ->
-                    parseMatrix(envName, isSmall = false)
-
-                "smallmatrix", "smallmatrix*" -> parseMatrix(envName, isSmall = true)
-                "array" -> parseArray()
-                "subarray" -> parseSubarray()
-                "tabular" -> parseTabular()
-                "align", "aligned", "align*", "gather", "gathered", "gather*",
-                "flalign", "flalign*" -> parseAligned(envName)
-                "alignat", "alignat*", "alignedat" -> parseAlignat(envName)
-                "split" -> parseSplit()
-                "multline", "multline*" -> parseMultline(envName)
-                "eqnarray", "eqnarray*" -> parseEqnarray(envName)
-                "subequations" -> parseSubequations()
-                "cases", "cases*" -> parseCases(envName, LatexNode.Cases.CasesStyle.NORMAL)
-                "dcases", "dcases*" -> parseCases(envName, LatexNode.Cases.CasesStyle.DISPLAY)
-                "rcases", "rcases*" -> parseCases(envName, LatexNode.Cases.CasesStyle.RIGHT)
-                "equation", "equation*", "displaymath" -> {
-                    val content = parseEnvironmentContent(envName)
-                    LatexNode.Environment(envName, content)
-                }
-
-                "RTL" -> {
-                    val content = parseEnvironmentContent("RTL")
-                    LatexNode.TextDirection(content, LatexNode.TextDirection.Direction.RTL)
-                }
-
-                "LTR" -> {
-                    val content = parseEnvironmentContent("LTR")
-                    LatexNode.TextDirection(content, LatexNode.TextDirection.Direction.LTR)
-                }
-
-                else -> {
-                    val content = parseEnvironmentContent(envName)
-                    LatexNode.Environment(envName, content)
-                }
+        return try {
+            val result = when (kindsByName[envName]) {
+                Kind.MATRIX -> parseMatrix(envName, isSmall = false)
+                Kind.SMALL_MATRIX -> parseMatrix(envName, isSmall = true)
+                Kind.ARRAY -> parseArray()
+                Kind.SUBARRAY -> parseSubarray()
+                Kind.TABULAR -> parseTabular()
+                Kind.ALIGN -> parseAligned(envName)
+                Kind.ALIGNAT -> parseAlignat(envName)
+                Kind.SPLIT -> parseSplit()
+                Kind.PROOF -> parseProofTree(context)
+                Kind.COMMUTATIVE_DIAGRAM -> CommutativeDiagramParser(context).parse()
+                Kind.MULTLINE -> parseMultline(envName)
+                Kind.EQNARRAY -> parseEqnarray(envName)
+                Kind.SUBEQUATIONS -> parseSubequations()
+                Kind.CASES -> parseCases(LatexNode.Cases.CasesStyle.NORMAL)
+                Kind.DISPLAY_CASES -> parseCases(LatexNode.Cases.CasesStyle.DISPLAY)
+                Kind.RIGHT_CASES -> parseCases(LatexNode.Cases.CasesStyle.RIGHT)
+                Kind.RTL -> LatexNode.TextDirection(parseEnvironmentContent(), LatexNode.TextDirection.Direction.RTL)
+                Kind.LTR -> LatexNode.TextDirection(parseEnvironmentContent(), LatexNode.TextDirection.Direction.LTR)
+                Kind.EQUATION, null -> LatexNode.Environment(envName, parseEnvironmentContent())
             }
+            // 环境内容停在结束标记前，由进入环境的这一层完成配对。
+            val closing = tokenStream.peek() as? LatexToken.EndEnvironment
+            if (!tokenStream.consumeClosing { it is LatexToken.EndEnvironment && it.name == envName }) {
+                val message = if (closing == null) "Missing \\end{$envName}"
+                    else "Expected \\end{$envName}, found \\end{${closing.name}}"
+                context.diagnostics.add(ParseDiagnostic(
+                    closing?.range ?: beginToken.range, message,
+                    ParseDiagnostic.Severity.ERROR, ParseDiagnostic.Category.MISMATCHED_ENVIRONMENT
+                ))
+            }
+            result.withSourceRange(tokenStream.rangeFrom(startOffset))
         } finally { context.popScope() }
-
-        // 为没有 sourceRange 的环境节点补充范围
-        if (result.sourceRange == null) {
-            val range = tokenStream.rangeFrom(startOffset)
-            return result.withSourceRange(range)
-        }
-        return result
     }
 
     // ====================================================================
@@ -114,13 +134,9 @@ internal class EnvironmentParser(private val context: LatexParserContext) {
      * 统一处理 matrix、aligned、split、eqnarray 等环境中的
      * EndEnvironment / Ampersand / NewLine token 分发逻辑。
      *
-     * @param envName 环境名（用于匹配 EndEnvironment）
      * @param handleSpecialNodes 是否将 HLine/CLine 作为独立行标记处理（仅 array/tabular 需要）
      */
-    private fun parseRowColumnStructure(
-        envName: String,
-        handleSpecialNodes: Boolean = false
-    ): RowColumnStructure {
+    private fun parseRowColumnStructure(handleSpecialNodes: Boolean = false): RowColumnStructure {
         val rows = mutableListOf<List<LatexNode>>()
         val rowGaps = mutableListOf<LatexNode.RowGap?>()
         var currentRow = mutableListOf<LatexNode>()
@@ -128,8 +144,8 @@ internal class EnvironmentParser(private val context: LatexParserContext) {
 
         context.pushScope()
         try {
-            while (!tokenStream.isEOF()) {
-                if ((tokenStream.peek() as? LatexToken.Command)?.name == "cr") {
+            while (!tokenStream.isEOF() && !tokenStream.peek().isScopeCloser()) {
+                if ((tokenStream.peek() as? LatexToken.Command)?.name.let { it == "cr" || it == "newline" }) {
                     if (currentCell.isNotEmpty()) {
                         currentRow.add(LatexNode.Group(context.normalizeStyleDeclarations(currentCell)))
                     }
@@ -142,23 +158,7 @@ internal class EnvironmentParser(private val context: LatexParserContext) {
                     rowGaps.add(null)
                     continue
                 }
-                when (val token = tokenStream.peek()) {
-                    is LatexToken.EndEnvironment -> {
-                        if (token.name == envName) {
-                            if (currentCell.hasVisibleContent()) {
-                                currentRow.add(LatexNode.Group(context.normalizeStyleDeclarations(currentCell)))
-                            }
-                            if (currentRow.isNotEmpty()) {
-                                rows.add(currentRow)
-                            }
-                            tokenStream.advance()
-                            break
-                        } else {
-                            HLog.w(TAG) { "mismatched end environment: expected $envName, got ${token.name}" }
-                            tokenStream.advance()
-                        }
-                    }
-
+                when (tokenStream.peek()) {
                     is LatexToken.Ampersand -> {
                         currentRow.add(LatexNode.Group(context.normalizeStyleDeclarations(currentCell)))
                         currentCell = mutableListOf()
@@ -202,6 +202,8 @@ internal class EnvironmentParser(private val context: LatexParserContext) {
                 }
             }
 
+            if (currentCell.hasVisibleContent()) currentRow.add(LatexNode.Group(context.normalizeStyleDeclarations(currentCell)))
+            if (currentRow.isNotEmpty()) rows.add(currentRow)
             return RowColumnStructure(rows, rowGaps)
         } finally { context.popScope() }
     }
@@ -266,7 +268,7 @@ internal class EnvironmentParser(private val context: LatexParserContext) {
         }
 
         val alignment = if (envName.endsWith("*")) parseOptionalBracketText() else null
-        val structure = parseRowColumnStructure(envName)
+        val structure = parseRowColumnStructure()
         return LatexNode.Matrix(
             structure.rows,
             matrixType,
@@ -283,14 +285,16 @@ internal class EnvironmentParser(private val context: LatexParserContext) {
         val stretch = arrayStretch()
         val separation = context.lengths["arraycolsep"]
         val alignment = parseAlignmentSpec()
-        val structure = parseRowColumnStructure("array", handleSpecialNodes = true)
-        return LatexNode.Array(structure.rows, alignment, rowGaps = structure.rowGaps, rowStretch = stretch, columnSep = separation)
+        val structure = parseRowColumnStructure(handleSpecialNodes = true)
+        return LatexNode.Array(structure.rows, alignment.columns, rowGaps = structure.rowGaps,
+            rowStretch = stretch, columnSep = separation, tightColumnBoundaries = alignment.tightBoundaries)
     }
 
     private fun parseSubarray(): LatexNode.Array {
         val alignment = parseAlignmentSpec()
-        val structure = parseRowColumnStructure("subarray")
-        return LatexNode.Array(structure.rows, alignment, rowGaps = structure.rowGaps)
+        val structure = parseRowColumnStructure()
+        return LatexNode.Array(structure.rows, alignment.columns, rowGaps = structure.rowGaps,
+            tightColumnBoundaries = alignment.tightBoundaries)
     }
 
     /**
@@ -300,15 +304,16 @@ internal class EnvironmentParser(private val context: LatexParserContext) {
         val stretch = arrayStretch()
         val separation = context.lengths["arraycolsep"]
         val alignment = parseAlignmentSpec()
-        val structure = parseRowColumnStructure("tabular", handleSpecialNodes = true)
-        return LatexNode.Tabular(structure.rows, alignment, rowGaps = structure.rowGaps, rowStretch = stretch, columnSep = separation)
+        val structure = parseRowColumnStructure(handleSpecialNodes = true)
+        return LatexNode.Tabular(structure.rows, alignment.columns, rowGaps = structure.rowGaps,
+            rowStretch = stretch, columnSep = separation, tightColumnBoundaries = alignment.tightBoundaries)
     }
 
     /**
      * 解析对齐环境
      */
     private fun parseAligned(envName: String): LatexNode.Aligned {
-        val structure = parseRowColumnStructure(envName)
+        val structure = parseRowColumnStructure()
         return LatexNode.Aligned(
             structure.rows,
             envName = envName,
@@ -331,7 +336,7 @@ internal class EnvironmentParser(private val context: LatexParserContext) {
      * 解析 split 环境
      */
     private fun parseSplit(): LatexNode.Split {
-        val structure = parseRowColumnStructure("split")
+        val structure = parseRowColumnStructure()
         return LatexNode.Split(structure.rows, rowGaps = structure.rowGaps)
     }
 
@@ -339,13 +344,28 @@ internal class EnvironmentParser(private val context: LatexParserContext) {
      * 解析 multline 环境
      */
     private fun parseMultline(envName: String): LatexNode.Multline {
+        var position: LatexNode.Multline.Position? = null
+        var width: String? = null
+        if (envName == "multlined") {
+            position = LatexNode.Multline.Position.CENTER
+            val option = tokenStream.readOptionalTokens()?.text()?.trim()
+            when (option) {
+                "t" -> position = LatexNode.Multline.Position.TOP
+                "b" -> position = LatexNode.Multline.Position.BOTTOM
+                "c", null -> Unit
+                else -> width = option.takeIf(ROW_GAP_PATTERN::matches)
+            }
+            if (option in setOf("t", "c", "b")) {
+                width = tokenStream.readOptionalTokens()?.text()?.trim()?.takeIf(ROW_GAP_PATTERN::matches)
+            }
+        }
         // multline 没有列分隔符，只有行分隔
         val lines = mutableListOf<LatexNode>()
         val rowGaps = mutableListOf<LatexNode.RowGap?>()
         var currentLine = mutableListOf<LatexNode>()
 
-        while (!tokenStream.isEOF()) {
-            if ((tokenStream.peek() as? LatexToken.Command)?.name == "cr") {
+        while (!tokenStream.isEOF() && !tokenStream.peek().isScopeCloser()) {
+            if ((tokenStream.peek() as? LatexToken.Command)?.name.let { it == "cr" || it == "newline" }) {
                 if (currentLine.isNotEmpty()) {
                     lines.add(LatexNode.Group(context.normalizeStyleDeclarations(currentLine)))
                 }
@@ -354,19 +374,7 @@ internal class EnvironmentParser(private val context: LatexParserContext) {
                 rowGaps.add(null)
                 continue
             }
-            when (val token = tokenStream.peek()) {
-                is LatexToken.EndEnvironment -> {
-                    if (token.name == envName) {
-                        if (currentLine.isNotEmpty()) {
-                            lines.add(LatexNode.Group(context.normalizeStyleDeclarations(currentLine)))
-                        }
-                        tokenStream.advance()
-                        break
-                    } else {
-                        tokenStream.advance()
-                    }
-                }
-
+            when (tokenStream.peek()) {
                 is LatexToken.NewLine -> {
                     if (currentLine.isNotEmpty()) {
                         lines.add(LatexNode.Group(context.normalizeStyleDeclarations(currentLine)))
@@ -385,14 +393,15 @@ internal class EnvironmentParser(private val context: LatexParserContext) {
             }
         }
 
-        return LatexNode.Multline(lines, envName = envName, rowGaps = rowGaps)
+        if (currentLine.isNotEmpty()) lines.add(LatexNode.Group(context.normalizeStyleDeclarations(currentLine)))
+        return LatexNode.Multline(lines, envName = envName, rowGaps = rowGaps, position = position, width = width)
     }
 
     /**
      * 解析 eqnarray 环境
      */
     private fun parseEqnarray(envName: String): LatexNode.Eqnarray {
-        val structure = parseRowColumnStructure(envName)
+        val structure = parseRowColumnStructure()
         return LatexNode.Eqnarray(
             structure.rows,
             envName = envName,
@@ -404,22 +413,22 @@ internal class EnvironmentParser(private val context: LatexParserContext) {
      * 解析 subequations 环境
      */
     private fun parseSubequations(): LatexNode.Subequations {
-        val content = parseEnvironmentContent("subequations")
+        val content = parseEnvironmentContent()
         return LatexNode.Subequations(content)
     }
 
     /**
      * 解析 cases / dcases / rcases 环境
      */
-    private fun parseCases(envName: String, style: LatexNode.Cases.CasesStyle): LatexNode.Cases {
+    private fun parseCases(style: LatexNode.Cases.CasesStyle): LatexNode.Cases {
         val cases = mutableListOf<Pair<LatexNode, LatexNode>>()
         val rowGaps = mutableListOf<LatexNode.RowGap?>()
         var expression = mutableListOf<LatexNode>()
         var condition = mutableListOf<LatexNode>()
         var isCondition = false
 
-        while (!tokenStream.isEOF()) {
-            if ((tokenStream.peek() as? LatexToken.Command)?.name == "cr") {
+        while (!tokenStream.isEOF() && !tokenStream.peek().isScopeCloser()) {
+            if ((tokenStream.peek() as? LatexToken.Command)?.name.let { it == "cr" || it == "newline" }) {
                 if (expression.isNotEmpty()) {
                     cases.add(
                         LatexNode.Group(context.normalizeStyleDeclarations(expression)) to
@@ -433,22 +442,7 @@ internal class EnvironmentParser(private val context: LatexParserContext) {
                 rowGaps.add(null)
                 continue
             }
-            when (val token = tokenStream.peek()) {
-                is LatexToken.EndEnvironment -> {
-                    if (token.name == envName) {
-                        if (expression.hasVisibleContent() || condition.hasVisibleContent()) {
-                            cases.add(
-                                LatexNode.Group(context.normalizeStyleDeclarations(expression)) to
-                                    LatexNode.Group(context.normalizeStyleDeclarations(condition))
-                            )
-                        }
-                        tokenStream.advance()
-                        break
-                    } else {
-                         tokenStream.advance()
-                    }
-                }
-
+            when (tokenStream.peek()) {
                 is LatexToken.Ampersand -> {
                     isCondition = true
                     tokenStream.advance()
@@ -481,6 +475,10 @@ internal class EnvironmentParser(private val context: LatexParserContext) {
             }
         }
 
+        if (expression.hasVisibleContent() || condition.hasVisibleContent()) {
+            cases.add(LatexNode.Group(context.normalizeStyleDeclarations(expression)) to
+                LatexNode.Group(context.normalizeStyleDeclarations(condition)))
+        }
         return LatexNode.Cases(cases, style, rowGaps = rowGaps)
     }
 
@@ -488,56 +486,99 @@ internal class EnvironmentParser(private val context: LatexParserContext) {
     // 辅助方法
     // ====================================================================
 
-    /**
-     * 解析列对齐规格（如 {ccc} 或 {rcl}）
-     */
-    private fun parseAlignmentSpec(): String {
-        if (tokenStream.peek() !is LatexToken.LeftBrace) return "c"
+    private data class ColumnSpec(val columns: String, val tightBoundaries: Set<Int> = emptySet())
 
-        tokenStream.advance() // consume {
-        val alignText = StringBuilder()
-        while (!tokenStream.isEOF() && tokenStream.peek() !is LatexToken.RightBrace) {
-            when (val token = tokenStream.peek()) {
-                is LatexToken.Text -> alignText.append(token.content)
-                else -> break
+    private fun parseAlignmentSpec(): ColumnSpec {
+        tokenStream.skipWhitespace()
+        if (tokenStream.peek() !is LatexToken.LeftBrace) return ColumnSpec("c")
+        val start = tokenStream.currentSourceOffset()
+        val tokens = tokenStream.readArgumentTokens()
+        val spec = (if (tokens.any { it is LatexToken.Command }) context.expandTokens(tokens) else tokens).text()
+        val columns = StringBuilder()
+        val tightBoundaries = mutableSetOf<Int>()
+        var columnCount = 0
+        var offset = 0
+
+        fun group(): String? {
+            while (spec.getOrNull(offset)?.isWhitespace() == true) offset++
+            if (spec.getOrNull(offset) != '{') return null
+            val body = ++offset
+            var depth = 1
+            while (offset < spec.length) {
+                when (spec[offset++]) {
+                    '{' -> depth++
+                    '}' -> if (--depth == 0) return spec.substring(body, offset - 1)
+                }
             }
-            tokenStream.advance()
+            return null
         }
-        if (tokenStream.peek() is LatexToken.RightBrace) {
-            tokenStream.advance() // consume }
+
+        fun read(end: Int, depth: Int): Boolean {
+            if (depth > 32) return false
+            while (offset < end) {
+                if (columns.length >= 1024) return false
+                when (val ch = spec[offset++]) {
+                    'l', 'c', 'r' -> { columns.append(ch); columnCount++ }
+                    '|', ':' -> columns.append(ch)
+                    '@' -> {
+                        if (group()?.isBlank() != true) return false
+                        tightBoundaries.add(columnCount)
+                    }
+                    '*' -> {
+                        val count = group()?.trim()?.toIntOrNull() ?: return false
+                        if (count !in 1..1024) return false
+                        val body = group() ?: return false
+                        val bodyEnd = offset - 1
+                        val columnStart = columnCount
+                        val outputStart = columns.length
+                        val boundariesBefore = tightBoundaries.toSet()
+                        offset = bodyEnd - body.length
+                        if (!read(bodyEnd, depth + 1)) return false
+                        offset = bodyEnd + 1
+                        val template = columns.substring(outputStart)
+                        if (columns.length + template.length * (count - 1) > 1024) return false
+                        val boundaries = tightBoundaries.filter { it !in boundariesBefore || it == columnStart }
+                        val step = columnCount - columnStart
+                        for (i in 1 until count) {
+                            columns.append(template)
+                            for (boundary in boundaries) tightBoundaries.add(boundary + step * i)
+                        }
+                        columnCount += step * (count - 1)
+                    }
+                    else -> if (!ch.isWhitespace()) return false
+                }
+            }
+            return offset == end
         }
-        return alignText.toString()
+
+        if (!read(spec.length, 0)) {
+            context.diagnostics.add(ParseDiagnostic(tokenStream.rangeFrom(start),
+                "Unsupported or invalid array column specification", ParseDiagnostic.Severity.WARNING,
+                ParseDiagnostic.Category.INVALID_ARGUMENT))
+        }
+        return ColumnSpec(columns.toString().ifEmpty { "c" }, tightBoundaries)
     }
 
     private fun parseOptionalBracketText(): String? {
-        if (tokenStream.peek() !is LatexToken.LeftBracket) return null
-        tokenStream.advance()
-        val result = StringBuilder()
-        while (!tokenStream.isEOF() && tokenStream.peek() !is LatexToken.RightBracket) {
-            when (val token = tokenStream.advance()) {
-                is LatexToken.Text -> result.append(token.content)
-                is LatexToken.Command -> result.append(token.name)
-                else -> Unit
+        if (tokenStream.openOptionalArgument() == null) return null
+        return buildString {
+            tokenStream.readBracketContent { token ->
+                when (token) {
+                    is LatexToken.Text -> append(token.content)
+                    is LatexToken.Command -> append(token.name)
+                    else -> Unit
+                }
             }
-        }
-        if (tokenStream.peek() is LatexToken.RightBracket) tokenStream.advance()
-        return result.toString().trim().ifEmpty { null }
+        }.trim().ifEmpty { null }
     }
 
     /**
      * 解析环境内容
      */
-    private fun parseEnvironmentContent(envName: String): List<LatexNode> {
+    private fun parseEnvironmentContent(): List<LatexNode> {
         val content = mutableListOf<LatexNode>()
 
-        while (!tokenStream.isEOF()) {
-            if (tokenStream.peek() is LatexToken.EndEnvironment &&
-                (tokenStream.peek() as LatexToken.EndEnvironment).name == envName
-            ) {
-                tokenStream.advance()
-                break
-            }
-
+        while (!tokenStream.isEOF() && !tokenStream.peek().isScopeCloser()) {
             val node = context.parseExpression()
             if (node != null) {
                 content.add(node)

@@ -161,6 +161,49 @@ class LatexPrinter : BaseLatexVisitor<String>() {
         return ""
     }
     
+    override fun visitHtml(node: LatexNode.Html): String {
+        output.append("Html(${node.attributes})[")
+        node.content.forEach { visit(it) }
+        output.append("]")
+        return ""
+    }
+
+    override fun visitInlineImage(node: LatexNode.InlineImage): String {
+        output.append("InlineImage(${node.source}, ${node.alt}, ${node.width}, ${node.height}, ${node.totalHeight})")
+        return ""
+    }
+
+    override fun visitProofTree(node: LatexNode.ProofTree): String {
+        output.append("ProofTree(rule=${node.rule}, rootAtTop=${node.rootAtTop}, premises=[")
+        node.premises.forEach { visit(it) }
+        output.append("], conclusion=")
+        visit(node.conclusion)
+        node.leftLabel?.let {
+            output.append(", leftLabel=")
+            visit(it)
+        }
+        node.rightLabel?.let {
+            output.append(", rightLabel=")
+            visit(it)
+        }
+        output.append(")")
+        return ""
+    }
+
+    override fun visitAccent(node: LatexNode.Accent): String {
+        output.append("Accent(${node.accentType}, skewMu=${node.skewMu})[")
+        visit(node.content)
+        output.append("]")
+        return ""
+    }
+
+    override fun visitTextAccent(node: LatexNode.TextAccent): String {
+        output.append("TextAccent(${node.accent})[")
+        visit(node.content)
+        output.append("]")
+        return ""
+    }
+
     override fun visitBigOperator(node: LatexNode.BigOperator): String {
         output.append("BigOperator(${node.operator})")
         if (node.subscript != null || node.superscript != null) {
@@ -201,6 +244,31 @@ class LatexPrinter : BaseLatexVisitor<String>() {
         return ""
     }
     
+    override fun visitCommutativeDiagram(node: LatexNode.CommutativeDiagram): String {
+        output.append("CD\n")
+        indent++
+        node.rows.forEachIndexed { index, row ->
+            printIndent()
+            output.append("row $index: [")
+            row.forEachIndexed { column, cell ->
+                if (column > 0) output.append(", ")
+                visit(cell)
+            }
+            output.append("]\n")
+        }
+        indent--
+        return ""
+    }
+
+    override fun visitDiagramConnector(node: LatexNode.DiagramConnector): String {
+        output.append("Connector(${node.kind})[")
+        node.firstLabel?.let { visit(it) }
+        output.append(", ")
+        node.secondLabel?.let { visit(it) }
+        output.append("]")
+        return ""
+    }
+
     override fun visitArray(node: LatexNode.Array): String {
         output.append("Array(alignment=${node.alignment})\n")
         indent++
@@ -264,8 +332,21 @@ class LatexPrinter : BaseLatexVisitor<String>() {
         return ""
     }
     
+    override fun visitExtensibleArrow(node: LatexNode.ExtensibleArrow): String {
+        output.append("ExtensibleArrow(").append(node.direction).append(", ")
+        visit(node.content)
+        node.below?.let { output.append(", "); visit(it) }
+        output.append(")")
+        return ""
+    }
+
+    override fun visitNewLine(node: LatexNode.NewLine): String {
+        output.append("NewLine")
+        return ""
+    }
+
     override fun visitHSpace(node: LatexNode.HSpace): String {
-        output.append("HSpace(${node.dimension})")
+        output.append(node.breakHint?.let { "BreakHint($it)" } ?: "HSpace(${node.dimension})")
         return ""
     }
     

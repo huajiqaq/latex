@@ -1,4 +1,5 @@
 import org.jetbrains.kotlin.gradle.ExperimentalWasmDsl
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     alias(libs.plugins.kotlinMultiplatform)
@@ -7,6 +8,9 @@ plugins {
     alias(libs.plugins.composeCompiler)
     alias(libs.plugins.mavenPublish)
 }
+
+// The optional font module is a test input only, not a renderer runtime dependency.
+evaluationDependsOn(":latex-fonts-katex")
 
 kotlin {
     jvmToolchain(21)
@@ -42,7 +46,14 @@ kotlin {
         }
     }
 
-    jvm()
+    macosArm64()
+
+    jvm {
+        compilerOptions {
+            jvmTarget.set(JvmTarget.JVM_11)
+            freeCompilerArgs.add("-Xjdk-release=11")
+        }
+    }
 
     js {
         browser()
@@ -54,6 +65,8 @@ kotlin {
         browser()
         binaries.executable()
     }
+
+    applyDefaultHierarchyTemplate()
 
     sourceSets {
         androidMain.dependencies {
@@ -72,9 +85,28 @@ kotlin {
         }
         commonTest.dependencies {
             implementation(libs.kotlin.test)
+            implementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:${libs.versions.kotlinx.coroutines.get()}")
         }
         jvmMain.dependencies {
             implementation(libs.kotlinx.coroutinesSwing)
+        }
+        val skiaTest = create("skiaTest") {
+            dependsOn(commonTest.get())
+            dependencies {
+                implementation(projects.latexFontsKatex)
+            }
+        }
+        macosTest {
+            dependsOn(skiaTest)
+            // Compose 1.10.3 aggregates production dependencies, not test-only font resources.
+            // Pass the assembled output to its Native test-bundle copier.
+            // https://github.com/JetBrains/compose-multiplatform/blob/v1.10.3/gradle-plugins/compose/src/main/kotlin/org/jetbrains/compose/resources/IosResources.kt
+            resources.srcDir(
+                project(":latex-fonts-katex").tasks.named("assembleMacosArm64MainResources")
+            )
+        }
+        jvmTest {
+            dependsOn(skiaTest)
         }
         jvmTest.dependencies {
             implementation(compose.desktop.currentOs)
@@ -90,7 +122,7 @@ mavenPublishing {
     coordinates(
         "io.github.huarangmeng",
         "latex-renderer",
-        rootProject.property("VERSION").toString()
+        rootProject.version.toString()
     )
 
     pom {

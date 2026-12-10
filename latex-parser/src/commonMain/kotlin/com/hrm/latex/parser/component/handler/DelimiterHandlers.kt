@@ -23,6 +23,7 @@
 package com.hrm.latex.parser.component.handler
 
 import com.hrm.latex.parser.component.LatexTokenStream
+import com.hrm.latex.parser.component.isScopeCloser
 import com.hrm.latex.parser.model.LatexNode
 import com.hrm.latex.parser.tokenizer.LatexToken
 
@@ -31,10 +32,35 @@ import com.hrm.latex.parser.tokenizer.LatexToken
  */
 internal fun CommandRegistry.installDelimiterHandlers() {
     fun LatexTokenStream.consumeDelimiterToken(): LatexToken? {
-        while (peek() is LatexToken.Whitespace) {
-            advance()
+        skipWhitespace()
+        val token = peekRequiredToken() ?: return null
+        // 裸右花括号仍可作为定界符。环境和显式分组的结束标记由外层解析器消费。
+        if (token.isScopeCloser() && token !is LatexToken.RightBrace) return null
+        return advance()
+    }
+
+    register("llbracket", "rrbracket") { name, _, _ ->
+        LatexNode.ManualSizedDelimiter(ParseUtils.delimiterFromName(name), 1f)
+    }
+
+    register("Set", "set") { command, ctx, _ ->
+        val argument = ctx.parseArgument() ?: LatexNode.Text("")
+        val content = (argument as? LatexNode.Group)?.children ?: listOf(argument)
+        val stretch = command == "Set"
+        fun isBar(node: LatexNode): Boolean = node is LatexNode.Text && node.content == "|"
+        val separator = content.indexOfFirst { isBar(it) || (stretch && it is LatexNode.Symbol && it.symbol == "|") }
+        val normalized = if (separator < 0) content else {
+            val explicitDouble = content[separator] is LatexNode.Symbol
+            val adjacentBars = stretch && !explicitDouble && content.getOrNull(separator + 1)?.let(::isBar) == true
+            val range = content[separator].sourceRange
+            // 仅替换首个分隔符，使条件里的绝对值和范数保留原义。
+            val middle = if (stretch) {
+                LatexNode.ManualSizedDelimiter(if (explicitDouble || adjacentBars) "‖" else "|", 1.8f, true, range)
+            } else LatexNode.Symbol("mid", "∣", range)
+            content.take(separator) + middle + content.drop(separator + if (adjacentBars) 2 else 1)
         }
-        return if (!isEOF()) advance() else null
+        if (stretch) LatexNode.Delimited("{", "}", normalized)
+        else LatexNode.Group(listOf(LatexNode.Symbol("lbrace", "{")) + normalized + LatexNode.Symbol("rbrace", "}"))
     }
 
     // \left...\right 自动伸缩
@@ -44,29 +70,12 @@ internal fun CommandRegistry.installDelimiterHandlers() {
             is LatexToken.Text -> if (leftToken.content == ".") "" else leftToken.content
             is LatexToken.LeftBrace -> "{"
             is LatexToken.LeftBracket -> "["
-            is LatexToken.Command -> when (leftToken.name) {
-                "langle" -> "⟨"
-                "lfloor" -> "⌊"
-                "lceil" -> "⌈"
-                "lgroup" -> "⟮"
-                "lmoustache" -> "⎰"
-                "lvert" -> "|"
-                "lVert" -> "‖"
-                // \left\vert and \left\Vert are common in set-builder / absolute-value notation.
-                // Without this mapping they would be treated as literal text "vert"/"Vert".
-                "vert" -> "|"
-                "Vert" -> "‖"
-                "|" -> "‖"
-                "lbrace" -> "{"
-                "{" -> "{"
-                "." -> ""
-                else -> leftToken.name
-            }
+            is LatexToken.Command -> if (leftToken.name == "|") "‖" else ParseUtils.delimiterFromName(leftToken.name)
             else -> "("
         }
 
         val content = mutableListOf<LatexNode>()
-        while (!stream.isEOF()) {
+        while (!stream.isEOF() && !stream.peek().isScopeCloser()) {
             if (stream.peek() is LatexToken.Command && (stream.peek() as LatexToken.Command).name == "right") {
                 break
             }
@@ -76,32 +85,15 @@ internal fun CommandRegistry.installDelimiterHandlers() {
             }
         }
 
-        if (stream.peek() is LatexToken.Command && (stream.peek() as LatexToken.Command).name == "right") {
-            stream.advance()
-        }
-
-        val rightToken = stream.consumeDelimiterToken()
+        val closed = stream.consumeClosing { it is LatexToken.Command && it.name == "right" }
+        val rightToken = if (closed) stream.consumeDelimiterToken() else null
+        if (rightToken == null) stream.hasIncompleteStructure = true
         val right = when (rightToken) {
             null -> ")"
             is LatexToken.Text -> if (rightToken.content == ".") "" else rightToken.content
             is LatexToken.RightBrace -> "}"
             is LatexToken.RightBracket -> "]"
-            is LatexToken.Command -> when (rightToken.name) {
-                "rangle" -> "⟩"
-                "rfloor" -> "⌋"
-                "rceil" -> "⌉"
-                "rgroup" -> "⟯"
-                "rmoustache" -> "⎱"
-                "rvert" -> "|"
-                "rVert" -> "‖"
-                "vert" -> "|"
-                "Vert" -> "‖"
-                "|" -> "‖"
-                "rbrace" -> "}"
-                "}" -> "}"
-                "." -> ""
-                else -> rightToken.name
-            }
+            is LatexToken.Command -> if (rightToken.name == "|") "‖" else ParseUtils.delimiterFromName(rightToken.name)
             else -> ")"
         }
 
@@ -140,29 +132,7 @@ internal fun CommandRegistry.installDelimiterHandlers() {
             is LatexToken.RightBrace -> "}"
             is LatexToken.LeftBracket -> "["
             is LatexToken.RightBracket -> "]"
-            is LatexToken.Command -> when (delimiterToken.name) {
-                "langle" -> "⟨"
-                "rangle" -> "⟩"
-                "lfloor" -> "⌊"
-                "rfloor" -> "⌋"
-                "lceil" -> "⌈"
-                "rceil" -> "⌉"
-                "lgroup" -> "⟮"
-                "rgroup" -> "⟯"
-                "lmoustache" -> "⎰"
-                "rmoustache" -> "⎱"
-                "lvert", "rvert" -> "|"
-                "lVert", "rVert" -> "‖"
-                "vert" -> "|"
-                "Vert" -> "‖"
-                "lbrace" -> "{"
-                "rbrace" -> "}"
-                "|" -> "‖"
-                "\\" -> "\\"
-                "{" -> "{"
-                "}" -> "}"
-                else -> delimiterToken.name
-            }
+            is LatexToken.Command -> if (delimiterToken.name == "|") "‖" else ParseUtils.delimiterFromName(delimiterToken.name)
             else -> "("
         }
 

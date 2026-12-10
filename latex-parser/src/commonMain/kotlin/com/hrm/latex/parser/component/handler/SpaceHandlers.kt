@@ -23,6 +23,8 @@
 package com.hrm.latex.parser.component.handler
 
 import com.hrm.latex.parser.model.LatexNode
+import com.hrm.latex.parser.ParseDiagnostic
+import com.hrm.latex.parser.model.SourceRange
 
 /**
  * 空格命令：\,  \:  \;  \quad  \qquad  \!  \hspace 及常用别名
@@ -30,6 +32,7 @@ import com.hrm.latex.parser.model.LatexNode
 internal fun CommandRegistry.installSpaceHandlers() {
     register(" ") { _, _, _ -> LatexNode.Space(LatexNode.Space.SpaceType.NORMAL) }
     register("space") { _, _, _ -> LatexNode.Space(LatexNode.Space.SpaceType.NORMAL) }
+    register("nobreakspace") { _, _, _ -> LatexNode.Space(LatexNode.Space.SpaceType.NON_BREAKING) }
     register(",") { _, _, _ -> LatexNode.Space(LatexNode.Space.SpaceType.THIN) }
     register("thinspace") { _, _, _ -> LatexNode.Space(LatexNode.Space.SpaceType.THIN) }
     register(":") { _, _, _ -> LatexNode.Space(LatexNode.Space.SpaceType.MEDIUM) }
@@ -47,17 +50,26 @@ internal fun CommandRegistry.installSpaceHandlers() {
     register("negthickspace") { _, _, _ -> LatexNode.HSpace("-0.277em") }
 
     register("hspace") { _, ctx, _ ->
-        val dimension = when (val arg = ctx.parseArgument()) {
-            is LatexNode.Text -> arg.content
-            is LatexNode.Group -> ParseUtils.extractText(arg.children)
-            else -> "0pt"
-        }
+        val dimension = ctx.parseArgument()?.let(ParseUtils::extractArgumentText) ?: "0pt"
         LatexNode.HSpace(dimension)
     }
 
-    register("kern", "mkern") { _, ctx, stream ->
+    register("kern", "mkern", "hskip", "mskip") { _, ctx, stream ->
         LatexNode.HSpace(ParseUtils.parseDimension(ctx, stream))
     }
-    register("allowbreak") { _, _, _ -> LatexNode.HSpace("0pt") }
-    register("cr") { _, _, _ -> LatexNode.NewLine() }
+    register("tmspace") { _, ctx, stream ->
+        val range = stream.peek(-1)?.range ?: SourceRange.EMPTY
+        val sign = stream.readArgumentTokens().text().trim()
+        val mathWidth = stream.readArgumentTokens().text().trim()
+        val textWidth = stream.readArgumentTokens().text().trim()
+        val dimension = if (ctx.inTextMode) textWidth else mathWidth
+        if (sign !in setOf("", "+", "-") || !ParseUtils.isDimension(sign + dimension)) {
+            ctx.diagnostics.add(ParseDiagnostic(range, "Invalid \\tmspace arguments", ParseDiagnostic.Severity.ERROR,
+                ParseDiagnostic.Category.INVALID_ARGUMENT))
+            LatexNode.Text("")
+        } else LatexNode.HSpace(sign + dimension)
+    }
+    register("allowbreak") { _, _, _ -> LatexNode.HSpace("0pt", breakHint = LatexNode.HSpace.BreakHint.ALLOW) }
+    register("nobreak") { _, _, _ -> LatexNode.HSpace("0pt", breakHint = LatexNode.HSpace.BreakHint.FORBID) }
+    register("cr", "newline") { _, _, _ -> LatexNode.NewLine() }
 }

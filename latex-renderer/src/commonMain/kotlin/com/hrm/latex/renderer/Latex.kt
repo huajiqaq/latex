@@ -53,10 +53,12 @@ import com.hrm.latex.renderer.model.HighlightRange
 import com.hrm.latex.renderer.model.LatexConfig
 import com.hrm.latex.renderer.model.LineBreakingConfig
 import com.hrm.latex.renderer.model.RenderContext
-import com.hrm.latex.renderer.model.defaultLatexFontFamilies
+import com.hrm.latex.renderer.model.resolveFontFamilies
 import com.hrm.latex.renderer.model.resolveThemeColors
 import com.hrm.latex.renderer.model.toContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 private const val TAG = "Latex"
@@ -85,23 +87,23 @@ fun Latex(
     config: LatexConfig = LatexConfig(),
     isDarkTheme: Boolean = isSystemInDarkTheme()
 ) {
+    val fontFamilies = config.resolveFontFamilies()
     val resolvedThemeColors = config.resolveThemeColors(isDarkTheme)
-
-    val fontFamilies = defaultLatexFontFamilies()
 
     // 缓存 MathFontProvider 实例：Provider 不是 data class，每次创建新实例会导致
     // RenderContext 的 equals 失效，进而使下游 remember(context) 永远 miss。
-    val provider = remember(fontFamilies) {
-        MathFontProviderFactory.create(fontFamilies)
+    val provider = remember(fontFamilies, config.mathFontProvider) {
+        config.mathFontProvider ?: MathFontProviderFactory.create(fontFamilies)
     }
 
-    // 构建渲染上下文（fontFamilies 由全局单例管理，bytes 异步加载完成后自动触发重组）
+    // 配置中的字体与默认字体的异步字节更新均参与上下文缓存。
     val context = remember(config, isDarkTheme, fontFamilies, provider) {
         config.toContext(isDarkTheme, fontFamilies, provider)
     }
 
     // 复用解析器实例以支持真正的增量解析
-    val parser = remember { IncrementalLatexParser() }
+    val parser = remember { IncrementalLatexParser(IncrementalLatexParser.PreviewMode.PROGRESSIVE) }
+    val parserMutex = remember { Mutex() }
 
     // 使用 State 来保存解析结果
     var document by remember { mutableStateOf(LatexNode.Document(emptyList())) }
@@ -121,20 +123,11 @@ fun Latex(
         // 切换到 Default 调度器执行解析
         val result = withContext(Dispatchers.Default) {
             try {
-                // 优化：计算增量部分
-                val currentInput = parser.getCurrentInput()
-
-                if (latex.startsWith(currentInput) && latex.length > currentInput.length) {
-                    // 增量追加：只解析新增部分
-                    val delta = latex.substring(currentInput.length)
-                    parser.append(delta)
-                } else {
-                    // 完全替换：清空后重新解析
-                    parser.clear()
-                    parser.append(latex)
+                // 输入更新可能在不同的后台线程执行，串行使用同一个分词和 AST 缓存。
+                parserMutex.withLock {
+                    parser.setInput(latex)
+                    parser.getPreviewDocument()
                 }
-
-                parser.getCurrentDocument()
             } catch (e: Exception) {
                 HLog.e(TAG, "增量解析失败", e)
                 // 解析失败时返回空文档
@@ -238,13 +231,13 @@ private fun LatexDocument(
         if (onNodeClick != null || onHyperlinkClick != null) LayoutMap() else null
     }
 
-    // NodeLayout 缓存：仅在 config 启用时创建，跨渲染周期复用相同 AST 子树+上下文的测量结果
+    // 增量节点缓存：复用保留的 AST 实例；测量环境变化时由渲染器失效。
     val layoutCache = remember(enableLayoutCache) {
         if (enableLayoutCache) LayoutCache() else null
     }
 
     // 使用 LatexRenderer 共享逻辑进行测量（与导出路径共用同一份代码）
-    val renderResult = remember(children, context, density, highlightRanges) {
+    val renderResult = remember(children, context, density, measurer, highlightRanges, layoutCache, layoutMap) {
         layoutMap?.clear()
         LatexRenderer.measure(children, context, measurer, density, highlightRanges, layoutMap, layoutCache)
     }

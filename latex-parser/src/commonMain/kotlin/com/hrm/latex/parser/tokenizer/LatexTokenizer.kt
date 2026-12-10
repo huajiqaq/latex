@@ -24,6 +24,7 @@
 package com.hrm.latex.parser.tokenizer
 
 import com.hrm.latex.base.log.HLog
+import com.hrm.latex.parser.SymbolMap
 import com.hrm.latex.parser.model.SourceRange
 
 /**
@@ -35,9 +36,13 @@ import com.hrm.latex.parser.model.SourceRange
  */
 class LatexTokenizer(private val input: String, startOffset: Int = 0) {
     private var position = startOffset
-    private val tokens = ArrayList<LatexToken>(estimateTokenCount(input.length - startOffset))
+    private var tokens = ArrayList<LatexToken>(estimateTokenCount(input.length - startOffset))
+    /** 文件末尾仍在读取的词法单元，供预览保留上一次完整结果。 */
+    internal var unfinishedUnitStart: Int? = null
+        private set
 
     companion object {
+        private val urlCommands = setOf("href", "url", "includegraphics")
         private const val TAG = "LatexTokenizer"
 
         /**
@@ -49,17 +54,21 @@ class LatexTokenizer(private val input: String, startOffset: Int = 0) {
             for (ch in charArrayOf(
                 '\\', '{', '}', '[', ']', '^', '\'', '_', '&',
                 '\n', '\r', '(', ')', '|', '.', '~', '%', '$',
-                ' ', '\t', '+', '-', '=', '<', '>', ',', ';', ':'
+                ' ', '\t', '+', '-', '*', '!', '=', '<', '>', ',', ';', ':'
             )) {
                 this[ch.code] = true
             }
         }
 
+        private val MATH_SYMBOL_CHARS = SymbolMap.getAllSymbols().values
+            .mapNotNull { it.singleOrNull() }
+            .filter { it.code > 127 && !it.isLetterOrDigit() }.toSet()
+
         /** 判断字符是否为 text token 的停止字符 */
         @Suppress("NOTHING_TO_INLINE")
         private inline fun isTextStopChar(ch: Char): Boolean {
             val code = ch.code
-            return code < 128 && TEXT_STOP_CHARS[code]
+            return if (code < 128) TEXT_STOP_CHARS[code] else ch in MATH_SYMBOL_CHARS
         }
 
         /**
@@ -76,85 +85,86 @@ class LatexTokenizer(private val input: String, startOffset: Int = 0) {
      */
     fun tokenize(): List<LatexToken> {
         HLog.d(TAG) { "开始词法分析，输入长度: ${input.length}" }
-
-        while (position < input.length) {
-            when (val char = peek()) {
-                '\\' -> handleBackslash()
-                '%' -> handleComment()
-                '~' -> {
-                    val start = position
-                    advance()
-                    tokens.add(LatexToken.Whitespace("\u00A0", SourceRange(start, position)))
-                }
-                '{' -> {
-                    val start = position
-                    advance()
-                    tokens.add(LatexToken.LeftBrace(SourceRange(start, position)))
-                }
-
-                '}' -> {
-                    val start = position
-                    advance()
-                    tokens.add(LatexToken.RightBrace(SourceRange(start, position)))
-                }
-
-                '[' -> {
-                    val start = position
-                    advance()
-                    tokens.add(LatexToken.LeftBracket(SourceRange(start, position)))
-                }
-
-                ']' -> {
-                    val start = position
-                    advance()
-                    tokens.add(LatexToken.RightBracket(SourceRange(start, position)))
-                }
-
-                '^' -> {
-                    val start = position
-                    advance()
-                    tokens.add(LatexToken.Superscript(SourceRange(start, position)))
-                }
-
-                '\'' -> {
-                    val start = position
-                    advance()
-                    tokens.add(LatexToken.Prime(SourceRange(start, position)))
-                }
-
-                '_' -> {
-                    val start = position
-                    advance()
-                    tokens.add(LatexToken.Subscript(SourceRange(start, position)))
-                }
-
-                '&' -> {
-                    val start = position
-                    advance()
-                    tokens.add(LatexToken.Ampersand(SourceRange(start, position)))
-                }
-                
-                '$' -> handleMathShift()
-                '+', '-', '=', '<', '>', ',', ';', ':' -> {
-                    val start = position
-                    tokens.add(LatexToken.Text(char.toString(), SourceRange(start, start + 1)))
-                    advance()
-                }
-                '(', ')', '|', '.' -> {
-                    val start = position
-                    tokens.add(LatexToken.Text(char.toString(), SourceRange(start, start + 1)))
-                    advance()
-                }
-
-                '\n', '\r' -> handleNewLine()
-                ' ', '\t' -> handleWhitespace()
-                else -> handleText()
-            }
+        if (readIndex != 0) {
+            tokens = ArrayList(tokens.subList(readIndex, tokens.size))
+            readIndex = 0
         }
+
+        while (position < input.length) scan()
 
         tokens.add(LatexToken.EOF(SourceRange(position, position)))
         HLog.d(TAG) { "词法分析完成，生成 ${tokens.size} 个 token" }
+        readIndex = tokens.size
         return tokens
+    }
+
+    private fun scan(readUrl: Boolean = true) {
+        when (val char = peek()) {
+            '\\' -> handleBackslash(readUrl)
+            '%' -> handleComment()
+            '~' -> {
+                val start = position
+                advance()
+                tokens.add(LatexToken.Whitespace("\u00A0", SourceRange(start, position)))
+            }
+            '{' -> {
+                val start = position
+                advance()
+                tokens.add(LatexToken.LeftBrace(SourceRange(start, position)))
+            }
+
+            '}' -> {
+                val start = position
+                advance()
+                tokens.add(LatexToken.RightBrace(SourceRange(start, position)))
+            }
+
+            '[' -> {
+                val start = position
+                advance()
+                tokens.add(LatexToken.LeftBracket(SourceRange(start, position)))
+            }
+
+            ']' -> {
+                val start = position
+                advance()
+                tokens.add(LatexToken.RightBracket(SourceRange(start, position)))
+            }
+
+            '^' -> {
+                val start = position
+                advance()
+                tokens.add(LatexToken.Superscript(SourceRange(start, position)))
+            }
+
+            '\'' -> {
+                val start = position
+                advance()
+                tokens.add(LatexToken.Prime(SourceRange(start, position)))
+            }
+
+            '_' -> {
+                val start = position
+                advance()
+                tokens.add(LatexToken.Subscript(SourceRange(start, position)))
+            }
+
+            '&' -> {
+                val start = position
+                advance()
+                tokens.add(LatexToken.Ampersand(SourceRange(start, position)))
+            }
+
+            '$' -> handleMathShift()
+            '+', '-', '*', '!', '=', '<', '>', ',', ';', ':', '(', ')', '|', '.' -> {
+                val start = position
+                tokens.add(LatexToken.Text(char.toString(), SourceRange(start, start + 1)))
+                advance()
+            }
+            '\n', '\r' -> handleNewLine()
+            ' ', '\t' -> handleWhitespace()
+            else -> handleTextOrMathSymbol()
+        }
     }
 
     private fun peek(offset: Int = 0): Char? {
@@ -168,14 +178,19 @@ class LatexTokenizer(private val input: String, startOffset: Int = 0) {
         return char
     }
 
-    private fun handleBackslash() {
+    private fun handleBackslash(readUrl: Boolean = true) {
         val start = position
         advance() // 跳过 \
 
-        if (peek() == '[' || peek() == ']') {
-            // \[ ... \] 是 display math 定界符，语义上等价于 $$ ... $$
+        val mathShift = when (peek()) {
+            '[', ']' -> 2
+            '(', ')' -> 1
+            else -> 0
+        }
+        if (mathShift != 0) {
+            // \[…\] 与 \(…\) 分别进入展示和行内数学模式。
             advance()
-            tokens.add(LatexToken.MathShift(2, SourceRange(start, position)))
+            tokens.add(LatexToken.MathShift(mathShift, SourceRange(start, position)))
             return
         }
 
@@ -214,6 +229,7 @@ class LatexTokenizer(private val input: String, startOffset: Int = 0) {
                 // \ 后跟 EOF — 产生一个空命令 token 以确保反斜杠位置被覆盖。
                 // 对增量分词至关重要：如果此处不产生 token，反斜杠的位置会成为"空洞"，
                 // 后续追加的字符（如 \+i → \i）不会被正确关联为 Command token。
+                unfinishedUnitStart = start
                 tokens.add(LatexToken.Command("", SourceRange(start, position)))
             }
             return
@@ -230,34 +246,95 @@ class LatexTokenizer(private val input: String, startOffset: Int = 0) {
                 while (position < input.length && input[position] != delimiter && input[position] != '\n') advance()
                 val text = input.substring(contentStart, position)
                 if (position < input.length && input[position] == delimiter) advance()
+                else if (position == input.length) unfinishedUnitStart = start
                 tokens.add(LatexToken.Text(if (starred) text.replace(" ", "␣") else text, SourceRange(start, position), literal = true))
-            }
+            } else unfinishedUnitStart = start
             return
         }
 
         when (commandName) {
-            "begin" -> {
+            "begin", "end" -> {
                 val envName = readEnvironmentName()
+                val range = SourceRange(start, position)
                 if (envName != null) {
-                    tokens.add(LatexToken.BeginEnvironment(envName, SourceRange(start, position)))
+                    tokens.add(if (commandName == "begin") LatexToken.BeginEnvironment(envName, range)
+                        else LatexToken.EndEnvironment(envName, range))
                 } else {
-                    tokens.add(LatexToken.Command(commandName, SourceRange(start, position)))
-                }
-            }
-
-            "end" -> {
-                val envName = readEnvironmentName()
-                if (envName != null) {
-                    tokens.add(LatexToken.EndEnvironment(envName, SourceRange(start, position)))
-                } else {
-                    tokens.add(LatexToken.Command(commandName, SourceRange(start, position)))
+                    if (position == input.length) unfinishedUnitStart = start
+                    tokens.add(LatexToken.Command(commandName, range))
                 }
             }
 
             else -> {
                 tokens.add(LatexToken.Command(commandName, SourceRange(start, position)))
+                if (readUrl && commandName in urlCommands) scanUrlArgument(commandName == "includegraphics")
             }
         }
+    }
+
+    /**
+     * 将超链接命令与第一个花括号参数作为一个词法单元。
+     * 参数里的 %、$、# 等字符按普通文本读取，保留花括号和反斜杠命令供宏替换使用。
+     */
+    private fun scanUrlArgument(readOptions: Boolean = false) {
+        scanUrlWhitespace()
+        if (readOptions && peek() == '[') {
+            // 可选参数也属于同一个分词单元，追加右括号后需要从命令处重新扫描。
+            var braces = 0
+            do {
+                val char = peek()
+                if (char == '{') braces++
+                if (char == '}') braces--
+                scan(readUrl = false)
+                if (char == ']' && braces == 0) break
+            } while (position < input.length)
+            scanUrlWhitespace()
+        }
+        if (peek() != '{') return
+        scanLiteralUrlGroup()
+    }
+
+    private fun scanUrlWhitespace() {
+        while (position < input.length) {
+            when (peek()) {
+                ' ', '\t' -> handleWhitespace()
+                '\r', '\n' -> handleNewLine()
+                '%' -> handleComment()
+                else -> break
+            }
+        }
+    }
+
+    private fun scanLiteralUrlGroup() {
+        var depth = 0
+        do {
+            val start = position
+            when (peek()) {
+                '{' -> {
+                    depth++
+                    advance()
+                    tokens.add(LatexToken.LeftBrace(SourceRange(start, position)))
+                }
+                '}' -> {
+                    depth--
+                    advance()
+                    tokens.add(LatexToken.RightBrace(SourceRange(start, position)))
+                }
+                '\\' -> {
+                    val escaped = peek(1)
+                    if (escaped != null && escaped in "#$%&~_^{}") {
+                        advance(2)
+                        tokens.add(LatexToken.Text(escaped.toString(), SourceRange(start, position), literal = true))
+                    } else {
+                        handleBackslash(readUrl = false)
+                    }
+                }
+                else -> {
+                    while (position < input.length && peek() != '{' && peek() != '}' && peek() != '\\') advance()
+                    tokens.add(LatexToken.Text(input.substring(start, position), SourceRange(start, position)))
+                }
+            }
+        } while (depth > 0 && position < input.length)
     }
 
     private fun Char.isAsciiLetter(): Boolean = this in 'a'..'z' || this in 'A'..'Z'
@@ -289,6 +366,15 @@ class LatexTokenizer(private val input: String, startOffset: Int = 0) {
         if (position > start) {
             tokens.add(LatexToken.Text(input.substring(start, position), SourceRange(start, position)))
         }
+    }
+
+    private fun handleTextOrMathSymbol() {
+        val char = peek()
+        if (char != null && char in MATH_SYMBOL_CHARS) {
+            val start = position
+            advance()
+            tokens.add(LatexToken.Text(char.toString(), SourceRange(start, position)))
+        } else handleText()
     }
 
     /**
@@ -389,91 +475,26 @@ class LatexTokenizer(private val input: String, startOffset: Int = 0) {
         }
     }
 
-    // ========== 流式 API（增量分词使用） ==========
+    /** 最近一个 token 所属的扫描单元起点，包括单元前被跳过的源码。 */
+    internal var restartOffset: Int = startOffset
+        private set
 
-    /**
-     * 扫描并返回下一个 token。
-     *
-     * 与 [tokenize] 不同，此方法不将 token 加入内部列表，
-     * 而是直接返回。到达文本末尾时返回 EOF token。
-     * 用于 [IncrementalTokenizer] 的逐 token 收敛分词。
-     */
+    /** 只有单元的首个 token 可以作为复用后缀的边界。 */
+    internal var firstInUnit: Boolean = true
+        private set
+
+    private var readIndex = 0
+
+    /** 与 [tokenize] 共用扫描规则，按需返回本次扫描单元中的 token。 */
     fun nextToken(): LatexToken {
-        if (position >= input.length) {
-            return LatexToken.EOF(SourceRange(position, position))
+        firstInUnit = readIndex == tokens.size
+        if (firstInUnit) {
+            restartOffset = position
+            if (position >= input.length) return LatexToken.EOF(SourceRange(position, position))
+            tokens.clear()
+            readIndex = 0
+            while (position < input.length && tokens.isEmpty()) scan()
         }
-
-        val savedSize = tokens.size
-        when (val char = peek()) {
-            '\\' -> handleBackslash()
-            '%' -> handleComment()
-            '~' -> {
-                val start = position
-                advance()
-                tokens.add(LatexToken.Whitespace("\u00A0", SourceRange(start, position)))
-            }
-            '{' -> {
-                val start = position
-                advance()
-                tokens.add(LatexToken.LeftBrace(SourceRange(start, position)))
-            }
-            '}' -> {
-                val start = position
-                advance()
-                tokens.add(LatexToken.RightBrace(SourceRange(start, position)))
-            }
-            '[' -> {
-                val start = position
-                advance()
-                tokens.add(LatexToken.LeftBracket(SourceRange(start, position)))
-            }
-            ']' -> {
-                val start = position
-                advance()
-                tokens.add(LatexToken.RightBracket(SourceRange(start, position)))
-            }
-            '^' -> {
-                val start = position
-                advance()
-                tokens.add(LatexToken.Superscript(SourceRange(start, position)))
-            }
-            '\'' -> {
-                val start = position
-                advance()
-                tokens.add(LatexToken.Prime(SourceRange(start, position)))
-            }
-            '_' -> {
-                val start = position
-                advance()
-                tokens.add(LatexToken.Subscript(SourceRange(start, position)))
-            }
-            '&' -> {
-                val start = position
-                advance()
-                tokens.add(LatexToken.Ampersand(SourceRange(start, position)))
-            }
-            '$' -> handleMathShift()
-            '+', '-', '=', '<', '>', ',', ';', ':' -> {
-                val start = position
-                tokens.add(LatexToken.Text(char.toString(), SourceRange(start, start + 1)))
-                advance()
-            }
-            '(', ')', '|', '.' -> {
-                val start = position
-                tokens.add(LatexToken.Text(char.toString(), SourceRange(start, start + 1)))
-                advance()
-            }
-            '\n', '\r' -> handleNewLine()
-            ' ', '\t' -> handleWhitespace()
-            else -> handleText()
-        }
-
-        // handleComment 不产生 token（注释被吞掉），需要递归处理
-        return if (tokens.size > savedSize) {
-            tokens.removeAt(tokens.lastIndex)
-        } else {
-            // 注释被跳过了，递归取下一个
-            nextToken()
-        }
+        return if (readIndex == tokens.size) LatexToken.EOF(SourceRange(position, position)) else tokens[readIndex++]
     }
 }

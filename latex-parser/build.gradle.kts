@@ -1,4 +1,5 @@
 import org.jetbrains.kotlin.gradle.ExperimentalWasmDsl
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.gradle.api.tasks.testing.Test
 
 plugins {
@@ -40,7 +41,14 @@ kotlin {
         }
     }
 
-    jvm()
+    macosArm64()
+
+    jvm {
+        compilerOptions {
+            jvmTarget.set(JvmTarget.JVM_11)
+            freeCompilerArgs.add("-Xjdk-release=11")
+        }
+    }
 
     js {
         browser()
@@ -63,6 +71,18 @@ kotlin {
     }
 }
 
+tasks.matching { it.name == "jsBrowserTest" || it.name == "wasmJsBrowserTest" }.configureEach {
+    // Karma 配置变化时重新生成浏览器启动配置并执行测试。
+    inputs.dir("karma.config.d").withPathSensitivity(PathSensitivity.RELATIVE)
+}
+
+tasks.named<Test>("jvmTest") {
+    inputs.dir(rootProject.file("test-corpus")).withPathSensitivity(PathSensitivity.RELATIVE)
+    if (providers.environmentVariable("UPDATE_CORPUS_BASELINE").orNull == "1") {
+        doNotTrackState("更新语料基线会写入测试输入目录")
+    }
+}
+
 tasks.withType<Test>().configureEach {
     testLogging {
         events("passed", "skipped", "failed")
@@ -76,7 +96,7 @@ mavenPublishing {
 
     signAllPublications()
 
-    coordinates("io.github.huarangmeng", "latex-parser", rootProject.property("VERSION").toString())
+    coordinates("io.github.huarangmeng", "latex-parser", rootProject.version.toString())
 
     pom {
         name.set("Kotlin Multiplatform LaTeX Parser")

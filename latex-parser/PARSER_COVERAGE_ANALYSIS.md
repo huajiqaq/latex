@@ -1,5 +1,24 @@
 # LaTeX 解析器功能覆盖分析
 
+## 公式兼容性补充
+
+- Plain TeX 数学字符：`\surd` 为普通原子，`\ldotp`/`\colon` 为标点，`\doteq`、`\relbar`、`\Relbar` 为关系原子。`\joinrel` 为 `-3mu` 的关系间距，可用于 `\relbar\joinrel\rightarrow` 等箭头拼接。
+- `\smallint` 使用固定的小型积分字形；`\intop`/`\ointop` 使用普通积分/环路积分字形。这三个命令默认上下限布局，可由 `\limits`/`\nolimits` 覆盖。
+- `\skew{3}\hat{A}` 将重音向右移动 `1.5mu`，支持带正负号的分组参数；`\skew3\hat A` 也可用。`{n\brack k}` / `{n\brace k}` 为方括号/花括号包围的无横线分数。
+- `\sp`/`\sb` 是上下标别名，支持宏展开和 `\let`；`\lq`/`\rq`、`\l`/`\L`、`\dag`/`\ddag` 同时可用于文本参数和独立字符。
+- 文本重音 `\'`、`\``、`\^`、`\~`、`\=`、`\u`、`\.`、`\"`、`\r`、`\H`、`\v`、`\c`、`\t`、`\d`、`\b` 保留为 `TextAccent` 节点，支持访问者与 MathML，并复用 KaTeX 字体的独立重音字形排版，避免 Web 字体缺少组合字符时错位。
+- 字体覆盖例外：KaTeX 未包含 U+0361 连音符及 `ł/Ł`；`\t` 采用字体内 `⌢` 字形按参数宽度缩放，`\l`/`\L` 采用字母加斜杠的组合回退。
+- AST 兼容性：文本重音由组合字符文本改为 `TextAccent`；直接实现 `LatexVisitor` 的调用方需实现 `visitTextAccent`，继承基础访问者的调用方仍可自动遍历其内容。数学重音新增 `skewMu` 字段。
+- AMS 符号补充 `\leqq`、`\gtreqless`、`\backepsilon`、`\lvertneqq`、`\npreceq`、`\upuparrows`。`\llbracket` 与 `\rrbracket` 可独立使用，也可随 `\left` / `\right` 或手动尺寸命令使用。
+- `\dotsb`、`\dotsc`、`\dotsi`、`\dotsm`、`\dotso` 区分居中和基线省略号。`\argmax`、`\argmin` 在展示公式中默认使用上下限布局。
+- 带标注的箭头包括 `\xrightleftharpoons`、`\xleftrightharpoons`、上下半箭头和双头箭头。参数格式为 `[下方]{上方}`。
+- `\text{...}` 支持 `\AA`、`\textdegree`、`\textemdash`、`\textbackslash` 等字符和 `\'{e}`、`\c{c}` 等文本重音。
+- 自动换行启用时，`\allowbreak` 提供候选断点，`\nobreak` 绑定相邻数学原子，`\newline` 直接换行。
+- `array` 和 `tabular` 的 `*{n}{规格}` 可重复列规格，`@{}` 移除相邻列之间的间距。当前实现覆盖 `l/c/r`、竖线、空 `@{}` 与嵌套重复。
+- `multlined` 可嵌在公式中，支持可选的垂直位置和宽度，如 `\begin{multlined}[b][8em]`。`\DeclarePairedDelimiterX` 支持带参数的定义体、`\delimsize`、星号自动伸缩与手动尺寸。
+- `siunitx` 新增 `\numlist`、`\qtylist` 和单位的 `per-mode=symbol` / `per-mode=fraction` 子集。`xcolor` 支持基本命名颜色、已定义颜色和 RGB 十六进制颜色的百分比混合，如 `red!30!blue`、`red!30!blue!50`。
+- `\mathcode` 支持十进制、八进制和十六进制赋值、局部作用域与 `\global`、数学原子类别、常见 TeX 字形槽位以及 `"8000` 数学活动字符。活动字符可用 `\def` 定义，作用限于数学模式。字体槽位兼容范围为直接字符槽位、OML 希腊字母及 OMS 的常用运算符。自定义字体寄存器与 catcode 仍在范围之外。
+
 ## 1. 基础结构
 
 ### ✅ 已支持
@@ -56,7 +75,12 @@
 - ✅ 变体: ε/ϵ, θ/ϑ, π/ϖ, ρ/ϱ, σ/ς, φ/ϕ, `\varGamma`–`\varOmega`
 
 #### 运算符
-- ✅ 基础: +, -, ×, ÷, ±, ∓, ⋅, ∗, ⊕, ⊗, ⊖, ⊘, ⊙
+- ✅ 基础: +, −, ×, ÷, ±, ∓, ⋅, ∗, ⊕, ⊗, ⊖, ⊘, ⊙
+- ✅ 数学模式 ASCII `-` 映射到 `Symbol("minus", "−")`（U+2212），覆盖二元、一元及上下标；保留源位置、文本连字符和显式 `\mathcode` 覆盖
+- ✅ Unicode 运算符和 `*`、`!` 独立分词，保留源码范围，支持与命令形式一致的数学原子分类
+- ✅ `SpaceType.SOURCE` 区分普通源码空白和显式空格；数学渲染及 MathML 忽略源码空白，文本内容保留空格
+- ✅ `SpaceType.NON_BREAKING` 保留 `~` 的显式宽度和不换行约束
+- ✅ 颜色、数学样式和字号声明不引入额外普通分组，也不丢弃显式空格；真实花括号分组仍保留语义
 - ✅ 关系: =, ≠, <, >, ≤, ≥, ≈, ≡, ∼, ≃, ≅, ≪, ≫
 - ✅ mathtools 定义关系: `\coloneqq`, `\eqqcolon`, `\dblcolon`
 - ✅ 集合: ∈, ∉, ⊂, ⊃, ⊆, ⊇, ∪, ∩, ∅, ℕ, ℤ, ℚ, ℝ, ℂ
@@ -175,7 +199,8 @@
 - ✅ `array` 数组环境（更通用的表格）
 - ✅ `matrix*`, `pmatrix*`, `bmatrix*`, `Bmatrix*`, `vmatrix*`, `Vmatrix*` 及 `[l|c|r]` 对齐
 - ✅ `smallmatrix*`, `subarray` 紧凑矩阵环境
-- ✅ `\arraystretch`、`\arraycolsep`、`\setlength{\arraycolsep}{...}` 控制行列间距，`\hdashline` 绘制虚线；同步布局与导出。长度赋值仅覆盖 arraycolsep。
+- ✅ `\arraystretch`、`\arraycolsep`、`\setlength{\arraycolsep}{...}` 控制行列间距，`\hdashline` 绘制虚线；同步布局与导出。
+- ✅ AMS `CD` 矩形交换图：`@>`、`@<`、`@A`、`@V` 各带两个可为空的标签，支持 `@)`、`@(`、`@=`、`@|`、`@\vert` 和 `@.`；支持有作用域的 `\minCDarrowwidth` 直赋及 `\setlength`。不包含斜箭头或 TikZ。
 
 ### ❌ 缺失
 - 无
@@ -227,6 +252,7 @@
 ### ✅ 已支持
 - ✅ `\hat{x}` 帽子 x̂
 - ✅ `\tilde{x}` 波浪线 x̃
+- ✅ `\widetilde{ABC}` 独立 `WIDETILDE` 宽波浪语义；保留 `TILDE`，新枚举值追加于末尾以维持旧 ordinal。MathML 输出可伸缩重音，无障碍描述区分宽波浪；AST 打印保留类型，编辑器以原始 LaTeX 源码回写并重解析（AST 调试打印不是 LaTeX 序列化器）。渲染默认复用矢量波浪路径，不依赖字体变体。
 - ✅ `\bar{x}` 上划线 x̄
 - ✅ `\overline{AB}` 长上划线
 - ✅ `\underline{text}` 下划线
@@ -276,6 +302,8 @@
 
 ## 8. 字体样式
 
+字体资源由 renderer 在运行时自动加载，无需手动初始化；可选 KaTeX 模块缺失或加载失败时回退系统字体，进程内不再重试。此行为不改变下列命令的解析支持；系统字体的字形与排版效果可能不同。
+
 ### ✅ 已支持
 - ✅ `\mathbf{x}` 粗体
 - ✅ `\mathit{x}` 斜体
@@ -283,6 +311,14 @@
 - ✅ `\mathsf{x}` 无衬线体
 - ✅ `\mathtt{x}` 等宽体
 - ✅ `\mathbb{R}` 黑板粗体 ℝ
+- ✅ 数集简写 `\N`、`\Z`、`\R`、`\Complex` 及 `\natnums`、`\reals`、`\Reals`、`\cnums`
+- ✅ `\char` 支持十进制、八进制、十六进制和反引号字符编码；`\hbox`、`\hskip`、`\mskip`、`\nobreakspace` 复用文本和间距节点
+- ✅ `\centernot`、`\slashed`、`\ddddot`、`\textcircled`、`\sout` 支持叠加斜线、四点重音、圈注和删除线
+- ✅ `prooftree` 支持公理、一至五前提的推理、左右标签、结论方向及推理线样式
+- ✅ `\set`、`\Set` 只替换第一个集合条件分隔符，`\vcenter` 以数学轴居中，`\angl` 和 `\phase` 绘制专用边框
+- ✅ `\mathnormal`、`\sixptsize` 和 `\TeX`、`\LaTeX`、`\KaTeX` 标志，复合冒号关系、成对箭头和带装饰的极限记号
+- ✅ `\futurelet` 和 `\@ifnextchar` 等分词分支控制，`\message`、`\errmessage` 分别产生信息和错误诊断
+- ✅ `\includegraphics` 保留图片尺寸和替代文字，`\htmlClass`、`\htmlId`、`\htmlData` 导出元数据，`\htmlStyle` 处理颜色声明
 - ✅ `\mathfrak{g}` 哥特体
 - ✅ `\mathcal{F}` 花体
 - ✅ `\mathscr{L}` 手写体
@@ -296,6 +332,12 @@
 - ✅ `\symsf{x}` Unicode 数学无衬线体
 - ✅ `\symrm{x}` Unicode 数学罗马体
 - ✅ `\textnormal`, `\textup`, `\textmd`, `\textsc`, `\textsl`, `\emph` 文本样式命令
+- ✅ `\textsc{...}` 对参数应用小型大写样式；`\sc` / `\scshape` 在当前分组内声明该样式。
+- ✅ `\rmfamily` / `\sffamily` / `\ttfamily`、`\bfseries` / `\mdseries`、`\itshape` / `\slshape` / `\upshape` 按属性叠加。
+- ✅ `\textulc{...}` / `\ulcshape` 恢复正常大小写，`\normalshape` 恢复默认字形，`\textnormal{...}` / `\normalfont` 恢复默认字体。
+- ✅ `\textup{...}` / `\upshape` 取消直立小型大写，或先将倾斜的小型大写切换为直立小型大写。
+- ✅ `\emph{...}` / `\em` 支持默认嵌套强调。旧式字体声明在文本模式先恢复默认字体，再应用各自属性。
+- ✅ `\textsw{...}` / `\swshape` 与 `\textssc{...}` / `\sscshape` 支持语法和字体回退，分别使用斜体和普通小型大写。
 - ✅ `\tiny` / `\scriptsize` / `\footnotesize` / `\small` / `\normalsize`
 - ✅ `\large` / `\Large` / `\LARGE` / `\huge` / `\Huge`
 
@@ -377,7 +419,7 @@ x^{\sum_{i=1}^{n}}
 - ✅ `displaymath` 展示数学环境
 - ✅ `align`, `aligned` 对齐环境
 - ✅ `gather`, `gathered` 居中环境
-- ✅ `cases` 分段函数
+- ✅ `cases` 分段函数（`表达式 & 条件` 两列保持输入顺序，均左对齐，不自动插入 `if`）
 - ✅ `split` 分割环境（用于单个方程内的多行分割）
 - ✅ `multline` 多行环境（第一行左对齐,最后一行右对齐,中间行居中）
 - ✅ `eqnarray` 方程数组（旧式语法,三列结构）
@@ -511,7 +553,7 @@ x^{\sum_{i=1}^{n}}
 
 `LatexNode.NewCommand.definition` 和 `NewEnvironment.beginDef/endDef` 现在保存 `List<LatexToken>`，不再是 `List<LatexNode>`。声明没有可渲染子节点；需要检查定义内容的调用方应读取 token。`CustomCommand` / `CustomEnvironment` 同样改为保存 token 定义。这里没有保留双份数据或兼容转换。
 
-星号宏定义可识别，但本库没有 TeX 的段落 token/long 参数模型。颜色不覆盖完整 xcolor 混色语言，长度赋值仅覆盖 arraycolsep；不支持 catcode、寄存器运算、文件输入或完整 TeX 条件指令集。不能用命令数量宣称完整 TeX 兼容率。
+星号宏定义可识别，但本库没有 TeX 的段落 token/long 参数模型。颜色不覆盖完整 xcolor 混色语言，长度赋值覆盖 `\arraycolsep` 和 `\minCDarrowwidth`；不支持 catcode、寄存器运算、文件输入或完整 TeX 条件指令集。不能用命令数量宣称完整 TeX 兼容率。
 
 ### 展开机制与资源边界
 
@@ -575,6 +617,7 @@ x^{\sum_{i=1}^{n}}
 ### ✅ 已支持
 
 #### 超链接
+- ✅ `\href` 和 `\url` 的花括号 URL 参数保留 `%20`、`$`、`#` 等字面字符
 - ✅ `\href{url}{text}` 超链接（蓝色下划线渲染，支持点击回调）
 - ✅ `\url{url}` URL 链接（显示 URL 文本，蓝色下划线渲染）
 

@@ -29,7 +29,7 @@ internal object KaTeXFontMetrics {
         713 -> VerticalMetrics(depth = 0f, height = 0.56778f) // ˉ
         714, 715, 728, 730 -> VerticalMetrics(depth = 0f, height = 0.69444f)
         729 -> VerticalMetrics(depth = 0f, height = 0.66786f) // ˙
-        8403 -> VerticalMetrics(depth = 0f, height = 0.66786f) // U+20DB
+        8403, 8404 -> VerticalMetrics(depth = 0f, height = 0.66786f) // U+20DB、U+20DC
         else -> VerticalMetrics(depth = 0f, height = 0.69444f)
     }
 
@@ -56,6 +56,9 @@ internal object KaTeXFontMetrics {
     /** KaTeX Size1/Size2 integral glyph italic correction in em units. */
     fun integralItalicCorrection(displayStyle: Boolean): Float =
         if (displayStyle) 0.44445f else 0.19445f
+
+    /** Main-Regular small integral, from its own glyph metrics rather than Size1/Size2. */
+    const val SMALL_INTEGRAL_ITALIC_CORRECTION = 0.11111f
 
     /** KaTeX `Math-Italic` accent skew in em units. */
     fun skew(codePoint: Int): Float = when (codePoint) {

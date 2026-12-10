@@ -25,6 +25,7 @@ package com.hrm.latex.parser
 
 import com.hrm.latex.parser.model.LatexNode
 import com.hrm.latex.parser.model.SourceRange
+import com.hrm.latex.parser.util.LatexPrinter
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -247,17 +248,17 @@ class SimpleFormulaTest {
     @Test
     fun testSuperscriptShouldNotSwallowFollowingMinusTerm() {
         val doc = parser.parse("-x^2-2ax")
-        // Expect tree: "-", Superscript(x,2), "-", "2ax"
-        assertTrue(doc.children[0] is LatexNode.Text)
-        assertEquals("-", (doc.children[0] as LatexNode.Text).content)
+        // Expect tree: minus, Superscript(x,2), minus, "2ax"
+        assertTrue(doc.children[0] is LatexNode.Symbol)
+        assertEquals("−", (doc.children[0] as LatexNode.Symbol).unicode)
         assertTrue(doc.children[1] is LatexNode.Superscript)
         val sup = doc.children[1] as LatexNode.Superscript
         assertTrue(sup.base is LatexNode.Text)
         assertEquals("x", (sup.base as LatexNode.Text).content)
         assertTrue(sup.exponent is LatexNode.Text)
         assertEquals("2", (sup.exponent as LatexNode.Text).content)
-        assertTrue(doc.children[2] is LatexNode.Text)
-        assertEquals("-", (doc.children[2] as LatexNode.Text).content)
+        assertTrue(doc.children[2] is LatexNode.Symbol)
+        assertEquals("−", (doc.children[2] as LatexNode.Symbol).unicode)
         assertTrue(doc.children[3] is LatexNode.Text)
         assertEquals("2ax", (doc.children[3] as LatexNode.Text).content)
     }
@@ -320,6 +321,30 @@ class SimpleFormulaTest {
         assertEquals(LatexNode.Accent.AccentType.TILDE, accent.accentType)
     }
     
+    @Test
+    fun testWideTildeKeepsItsOwnSemanticThroughComposition() {
+        val source = """\widetilde{\tilde{x}+\widetilde{AB}}_i^2"""
+        val doc = parser.parse(source)
+        fun accents(node: LatexNode): List<LatexNode.Accent.AccentType> =
+            listOfNotNull((node as? LatexNode.Accent)?.accentType) + node.children().flatMap(::accents)
+        assertEquals(
+            listOf(LatexNode.Accent.AccentType.WIDETILDE, LatexNode.Accent.AccentType.TILDE,
+                LatexNode.Accent.AccentType.WIDETILDE),
+            accents(doc)
+        )
+        assertTrue(LatexPrinter().print(doc).contains("Accent(WIDETILDE,"))
+        val shifted = assertIs<LatexNode.Accent>(parser.parse("""\skew{-4}\widetilde{AB}""").children.single())
+        assertEquals(LatexNode.Accent.AccentType.WIDETILDE, shifted.accentType)
+        assertEquals(-2f, shifted.skewMu)
+        val oldOrder = ("HAT TILDE BAR DOT DDOT DDDOT VEC OVERLINE UNDERLINE OVERBRACE UNDERBRACE " +
+            "WIDEHAT OVERRIGHTARROW OVERLEFTARROW CANCEL BCANCEL XCANCEL GRAVE ACUTE CHECK BREVE RING " +
+            "OVERBRACKET UNDERBRACKET WIDECHECK OVERLEFTRIGHTARROW UNDERLEFTARROW UNDERRIGHTARROW " +
+            "OVERPAREN UNDERPAREN DDDDOT CENTER_NOT SLASHED OVER_RIGHT_DOUBLE OVER_LEFT_HARPOON " +
+            "OVER_RIGHT_HARPOON UNDER_BOTH_ARROWS OVER_GROUP UNDER_GROUP OVER_SEGMENT UNDER_SEGMENT UNDER_TILDE").split(' ')
+        assertEquals(oldOrder, LatexNode.Accent.AccentType.entries.take(oldOrder.size).map { it.name })
+        assertEquals(oldOrder.size, LatexNode.Accent.AccentType.WIDETILDE.ordinal)
+    }
+
     @Test
     fun testOverline() {
         val doc = parser.parse("\\overline{AB}")
@@ -474,7 +499,9 @@ class SimpleFormulaTest {
     @Test
     fun testStackrel() {
         val doc = parser.parse("\\stackrel{def}{=}")
-        val stack = doc.children[0] as LatexNode.Stack
+        val relation = doc.children[0] as LatexNode.MathClass
+        assertEquals(LatexNode.MathClass.AtomClass.REL, relation.atomClass)
+        val stack = relation.content.single() as LatexNode.Stack
         assertNotNull(stack.above, "Above content should not be null for stackrel")
         assertNull(stack.below, "Below content should be null for stackrel")
     }

@@ -23,6 +23,7 @@
 
 package com.hrm.latex.parser.model
 
+import com.hrm.latex.parser.visitor.CommutativeDiagramVisitor
 import com.hrm.latex.parser.visitor.LatexVisitor
 import com.hrm.latex.parser.tokenizer.LatexToken
 import kotlin.js.JsName
@@ -59,6 +60,60 @@ sealed class LatexNode {
 
     /** 双分派：将访问者分派到对应的 visit 方法 */
     abstract fun <T> accept(visitor: LatexVisitor<T>): T
+
+    /** 公式主体与导出时使用的 HTML 扩展属性。 */
+    data class Html(
+        val content: List<LatexNode>,
+        val attributes: Map<String, String>,
+        val color: String? = null,
+        override val sourceRange: SourceRange? = null,
+    ) : LatexNode() {
+        override fun children() = content
+        override fun withSourceRange(range: SourceRange) = copy(sourceRange = range)
+        override fun withChildren(newChildren: List<LatexNode>) = copy(content = newChildren)
+        override fun <T> accept(visitor: LatexVisitor<T>) = visitor.visitHtml(this)
+    }
+
+    /** 源地址与原始 TeX 尺寸由宿主决定如何加载和解析。 */
+    data class InlineImage(
+        val source: String,
+        val alt: String,
+        val height: String,
+        val width: String? = null,
+        val totalHeight: String? = null,
+        override val sourceRange: SourceRange? = null,
+    ) : LatexNode() {
+        override fun children() = emptyList<LatexNode>()
+        override fun withSourceRange(range: SourceRange) = copy(sourceRange = range)
+        override fun withChildren(newChildren: List<LatexNode>) = this
+        override fun <T> accept(visitor: LatexVisitor<T>) = visitor.visitInlineImage(this)
+    }
+
+    /** 由有序前提推导出结论，左右标签贴在本层推理线上。叶子只有结论。 */
+    data class ProofTree(
+        val conclusion: LatexNode,
+        val premises: List<LatexNode> = emptyList(),
+        val leftLabel: LatexNode? = null,
+        val rightLabel: LatexNode? = null,
+        val rule: Rule = Rule.SOLID,
+        val rootAtTop: Boolean = false,
+        override val sourceRange: SourceRange? = null,
+    ) : LatexNode() {
+        enum class Rule { NONE, SOLID, DASHED, DOTTED, DOUBLE }
+
+        override fun children() = premises + listOfNotNull(conclusion, leftLabel, rightLabel)
+        override fun withSourceRange(range: SourceRange) = copy(sourceRange = range)
+        override fun withChildren(newChildren: List<LatexNode>): LatexNode {
+            val i = premises.size
+            return copy(
+                premises = newChildren.take(i),
+                conclusion = newChildren[i],
+                leftLabel = if (leftLabel != null) newChildren[i + 1] else null,
+                rightLabel = if (rightLabel != null) newChildren.last() else null,
+            )
+        }
+        override fun <T> accept(visitor: LatexVisitor<T>) = visitor.visitProofTree(this)
+    }
 
     // ====================================================================
     // 函数式遍历 API
@@ -289,6 +344,42 @@ sealed class LatexNode {
         override fun <T> accept(visitor: LatexVisitor<T>) = visitor.visitMatrix(this)
     }
 
+    /** Even rows contain objects and horizontal edges; odd rows contain vertical edges and gaps. */
+    data class CommutativeDiagram(
+        val rows: List<List<LatexNode>>,
+        override val sourceRange: SourceRange? = null,
+    ) : LatexNode() {
+        override fun children() = rows.flatten()
+        override fun withSourceRange(range: SourceRange) = copy(sourceRange = range)
+        override fun withChildren(newChildren: List<LatexNode>) = copy(rows = rebuildRows(rows, newChildren))
+        override fun <T> accept(visitor: LatexVisitor<T>): T = when (visitor) {
+            is CommutativeDiagramVisitor<T> -> visitor.visitCommutativeDiagram(this)
+            else -> visitor.visitGroup(Group(children(), sourceRange))
+        }
+    }
+
+    /** Labels are above/below for horizontal edges and left/right for vertical edges. */
+    data class DiagramConnector(
+        val kind: Kind,
+        val firstLabel: LatexNode?,
+        val secondLabel: LatexNode?,
+        val minWidth: String = "2.5pc",
+        override val sourceRange: SourceRange? = null,
+    ) : LatexNode() {
+        enum class Kind { RIGHT, LEFT, UP, DOWN, HORIZONTAL_EQUAL, VERTICAL_EQUAL, NONE }
+
+        override fun children() = listOfNotNull(firstLabel, secondLabel)
+        override fun withSourceRange(range: SourceRange) = copy(sourceRange = range)
+        override fun withChildren(newChildren: List<LatexNode>) = copy(
+            firstLabel = if (firstLabel == null) null else newChildren.first(),
+            secondLabel = if (secondLabel == null) null else newChildren.last(),
+        )
+        override fun <T> accept(visitor: LatexVisitor<T>): T = when (visitor) {
+            is CommutativeDiagramVisitor<T> -> visitor.visitDiagramConnector(this)
+            else -> visitor.visitGroup(Group(children(), sourceRange))
+        }
+    }
+
     /**
      * 数组节点（array环境，更通用的表格）
      */
@@ -298,7 +389,8 @@ sealed class LatexNode {
         override val sourceRange: SourceRange? = null,
         val rowGaps: List<RowGap?> = emptyList(),
         val rowStretch: Float = 1f,
-        val columnSep: String? = null
+        val columnSep: String? = null,
+        val tightColumnBoundaries: Set<Int> = emptySet()
     ) : LatexNode() {
         override fun children() = rows.flatten()
         override fun withSourceRange(range: SourceRange) = copy(sourceRange = range)
@@ -316,7 +408,11 @@ sealed class LatexNode {
         override val sourceRange: SourceRange? = null
     ) : LatexNode() {
         enum class SpaceType {
-            THIN, MEDIUM, THICK, QUAD, QQUAD, NORMAL, NEGATIVE_THIN
+            THIN, MEDIUM, THICK, QUAD, QQUAD, NORMAL, NEGATIVE_THIN,
+            /** Source whitespace: ignored in math mode, preserved in text mode. */
+            SOURCE,
+            /** Explicit nonbreaking space (~). */
+            NON_BREAKING
         }
 
         override fun children() = emptyList<LatexNode>()
@@ -330,8 +426,11 @@ sealed class LatexNode {
      */
     data class HSpace(
         val dimension: String,
-        override val sourceRange: SourceRange? = null
+        override val sourceRange: SourceRange? = null,
+        val breakHint: BreakHint? = null
     ) : LatexNode() {
+        enum class BreakHint { ALLOW, FORBID }
+
         override fun children() = emptyList<LatexNode>()
         override fun withSourceRange(range: SourceRange) = copy(sourceRange = range)
         override fun withChildren(newChildren: List<LatexNode>) = this
@@ -435,7 +534,9 @@ sealed class LatexNode {
     data class Accent(
         val content: LatexNode,
         val accentType: AccentType,
-        override val sourceRange: SourceRange? = null
+        override val sourceRange: SourceRange? = null,
+        /** Horizontal accent displacement; Plain TeX's \skew moves by half its argument. */
+        val skewMu: Float = 0f
     ) : LatexNode() {
         enum class AccentType {
             HAT, TILDE, BAR, DOT, DDOT, DDDOT, VEC, OVERLINE, UNDERLINE, OVERBRACE, UNDERBRACE,
@@ -443,13 +544,37 @@ sealed class LatexNode {
             GRAVE, ACUTE, CHECK, BREVE, RING,
             OVERBRACKET, UNDERBRACKET,
             WIDECHECK, OVERLEFTRIGHTARROW, UNDERLEFTARROW, UNDERRIGHTARROW,
-            OVERPAREN, UNDERPAREN
+            OVERPAREN, UNDERPAREN, DDDDOT, CENTER_NOT, SLASHED,
+            OVER_RIGHT_DOUBLE, OVER_LEFT_HARPOON, OVER_RIGHT_HARPOON, UNDER_BOTH_ARROWS,
+            OVER_GROUP, UNDER_GROUP, OVER_SEGMENT, UNDER_SEGMENT, UNDER_TILDE,
+            // Append new semantics so existing accent ordinals remain stable.
+            WIDETILDE
         }
 
         override fun children() = listOf(content)
         override fun withSourceRange(range: SourceRange) = copy(sourceRange = range)
         override fun withChildren(newChildren: List<LatexNode>) = copy(content = newChildren[0])
         override fun <T> accept(visitor: LatexVisitor<T>) = visitor.visitAccent(this)
+    }
+
+    /** A text accent kept separate from its base so fonts need no combining-mark support. */
+    data class TextAccent(
+        val content: LatexNode,
+        val accent: Kind,
+        override val sourceRange: SourceRange? = null
+    ) : LatexNode() {
+        enum class Kind(val command: String, val combining: Char) {
+            ACUTE("'", '\u0301'), GRAVE("`", '\u0300'), CIRCUMFLEX("^", '\u0302'),
+            TILDE("~", '\u0303'), MACRON("=", '\u0304'), BREVE("u", '\u0306'),
+            DOT(".", '\u0307'), DIAERESIS("\"", '\u0308'), RING("r", '\u030A'),
+            DOUBLE_ACUTE("H", '\u030B'), CARON("v", '\u030C'), CEDILLA("c", '\u0327'),
+            DOT_BELOW("d", '\u0323'), BAR_BELOW("b", '\u0331'), TIE("t", '\u0361')
+        }
+
+        override fun children() = listOf(content)
+        override fun withSourceRange(range: SourceRange) = copy(sourceRange = range)
+        override fun withChildren(newChildren: List<LatexNode>) = copy(content = newChildren[0])
+        override fun <T> accept(visitor: LatexVisitor<T>) = visitor.visitTextAccent(this)
     }
 
     /**
@@ -463,7 +588,10 @@ sealed class LatexNode {
     ) : LatexNode() {
         enum class Direction {
             RIGHT, LEFT, BOTH, HOOK_RIGHT, HOOK_LEFT,
-            RIGHT_DOUBLE, LEFT_DOUBLE, BOTH_DOUBLE, MAPSTO, EQUAL
+            RIGHT_DOUBLE, LEFT_DOUBLE, BOTH_DOUBLE, MAPSTO, EQUAL,
+            RIGHT_HARPOON_UP, RIGHT_HARPOON_DOWN, LEFT_HARPOON_UP, LEFT_HARPOON_DOWN,
+            RIGHT_LEFT_HARPOONS, LEFT_RIGHT_HARPOONS, TWO_HEAD_RIGHT, TWO_HEAD_LEFT,
+            RIGHT_LEFT_ARROWS, TO_FROM
         }
 
         override fun children() = listOfNotNull(content, below)
@@ -509,7 +637,60 @@ sealed class LatexNode {
     ) : LatexNode() {
         enum class StyleType {
             BOLD, BOLD_SYMBOL, ITALIC, ROMAN, SANS_SERIF, MONOSPACE,
-            BLACKBOARD_BOLD, FRAKTUR, SCRIPT, CALLIGRAPHIC
+            BLACKBOARD_BOLD, FRAKTUR, SCRIPT, CALLIGRAPHIC, SMALL_CAPS,
+            TEXT_ROMAN, TEXT_SANS_SERIF, TEXT_MONOSPACE, TEXT_BOLD, TEXT_MEDIUM,
+            TEXT_ITALIC, TEXT_SLANTED, TEXT_UPRIGHT, TEXT_UPPER_LOWER_CASE,
+            TEXT_NORMAL_SHAPE, TEXT_NORMAL, LEGACY_SMALL_CAPS, TEXT_STRAIGHTEN,
+            TEXT_EMPHASIS, TEXT_INHERIT_SLOPE,
+            LEGACY_BOLD, LEGACY_ITALIC, LEGACY_ROMAN, LEGACY_SANS_SERIF, LEGACY_MONOSPACE, LEGACY_SLANTED, MATH_NORMAL;
+
+            private enum class Axis { LEGACY, FAMILY, SERIES, SLOPE, CASE, UPRIGHT, EMPHASIS, SHAPE, FONT }
+
+            private val axis: Axis
+                get() = when (this) {
+                    TEXT_ROMAN, TEXT_SANS_SERIF, TEXT_MONOSPACE -> Axis.FAMILY
+                    TEXT_BOLD, TEXT_MEDIUM -> Axis.SERIES
+                    TEXT_ITALIC, TEXT_SLANTED, TEXT_STRAIGHTEN -> Axis.SLOPE
+                    TEXT_UPRIGHT -> Axis.UPRIGHT
+                    TEXT_EMPHASIS, TEXT_INHERIT_SLOPE -> Axis.EMPHASIS
+                    SMALL_CAPS, TEXT_UPPER_LOWER_CASE -> Axis.CASE
+                    TEXT_NORMAL_SHAPE -> Axis.SHAPE
+                    TEXT_NORMAL, LEGACY_SMALL_CAPS, LEGACY_SLANTED -> Axis.FONT
+                    else -> Axis.LEGACY
+                }
+
+            val isTextStyle: Boolean get() = axis != Axis.LEGACY
+
+            /** Text-mode equivalents of the legacy switches that also select math alphabets. */
+            val legacyTextStyle: StyleType?
+                get() = when (this) {
+                    LEGACY_BOLD -> TEXT_BOLD
+                    LEGACY_ITALIC -> TEXT_ITALIC
+                    LEGACY_ROMAN -> TEXT_ROMAN
+                    LEGACY_SANS_SERIF -> TEXT_SANS_SERIF
+                    LEGACY_MONOSPACE -> TEXT_MONOSPACE
+                    else -> null
+                }
+
+            // Null means the command leaves the incoming slope alone.
+            internal val slopedShape: Boolean?
+                get() = when (this) {
+                    ITALIC, TEXT_ITALIC, TEXT_SLANTED, LEGACY_ITALIC, LEGACY_SLANTED -> true
+                    BOLD_SYMBOL -> null
+                    else -> when (axis) {
+                        Axis.FAMILY, Axis.SERIES, Axis.CASE, Axis.EMPHASIS -> null
+                        else -> false
+                    }
+                }
+
+            internal fun supersedes(previous: StyleType): Boolean = when (axis) {
+                Axis.LEGACY, Axis.FONT -> true
+                Axis.SHAPE -> when (previous.axis) {
+                    Axis.SLOPE, Axis.CASE, Axis.UPRIGHT, Axis.EMPHASIS, Axis.SHAPE -> true
+                    else -> false
+                }
+                else -> axis == previous.axis
+            }
         }
 
         override fun children() = content
@@ -612,7 +793,7 @@ sealed class LatexNode {
     ) : LatexNode() {
         enum class SizeType {
             TINY, SCRIPT_SIZE, FOOTNOTE_SIZE, SMALL, NORMAL_SIZE,
-            LARGE, LARGE_2, LARGE_3, HUGE, HUGE_2
+            LARGE, LARGE_2, LARGE_3, HUGE, HUGE_2, SIX_POINT
         }
 
         override fun children() = content
@@ -721,8 +902,12 @@ sealed class LatexNode {
         val lines: List<LatexNode>,
         val envName: String? = null,
         override val sourceRange: SourceRange? = null,
-        val rowGaps: List<RowGap?> = emptyList()
+        val rowGaps: List<RowGap?> = emptyList(),
+        val position: Position? = null,
+        val width: String? = null
     ) : LatexNode() {
+        enum class Position { TOP, CENTER, BOTTOM }
+
         override fun children() = lines
         override fun withSourceRange(range: SourceRange) = copy(sourceRange = range)
         override fun withChildren(newChildren: List<LatexNode>) = copy(lines = newChildren)
@@ -1117,7 +1302,8 @@ sealed class LatexNode {
         override val sourceRange: SourceRange? = null,
         val rowGaps: List<RowGap?> = emptyList(),
         val rowStretch: Float = 1f,
-        val columnSep: String? = null
+        val columnSep: String? = null,
+        val tightColumnBoundaries: Set<Int> = emptySet()
     ) : LatexNode() {
         override fun children() = rows.flatten()
         override fun withSourceRange(range: SourceRange) = copy(sourceRange = range)
@@ -1201,7 +1387,7 @@ sealed class LatexNode {
         val modStyle: ModStyle,
         override val sourceRange: SourceRange? = null
     ) : LatexNode() {
-        enum class ModStyle { BMOD, PMOD, MOD }
+        enum class ModStyle { BMOD, PMOD, MOD, POD }
 
         override fun children() = listOfNotNull(content)
         override fun withSourceRange(range: SourceRange) = copy(sourceRange = range)
@@ -1337,7 +1523,7 @@ sealed class LatexNode {
         val shift: String? = null,
         override val sourceRange: SourceRange? = null
     ) : LatexNode() {
-        enum class LayoutType { RAISE_BOX, RULE }
+        enum class LayoutType { RAISE_BOX, RULE, V_CENTER, POOR_MANS_BOLD }
 
         override fun children() = content
         override fun withSourceRange(range: SourceRange) = copy(sourceRange = range)

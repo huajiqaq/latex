@@ -1,4 +1,5 @@
 import org.jetbrains.kotlin.gradle.ExperimentalWasmDsl
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     alias(libs.plugins.kotlinMultiplatform)
@@ -39,7 +40,14 @@ kotlin {
         }
     }
 
-    jvm()
+    macosArm64()
+
+    jvm {
+        compilerOptions {
+            jvmTarget.set(JvmTarget.JVM_11)
+            freeCompilerArgs.add("-Xjdk-release=11")
+        }
+    }
 
     js {
         browser()
@@ -67,7 +75,7 @@ mavenPublishing {
 
     signAllPublications()
 
-    coordinates("io.github.huarangmeng", "latex-base", rootProject.property("VERSION").toString())
+    coordinates("io.github.huarangmeng", "latex-base", rootProject.version.toString())
 
     pom {
         name.set("Kotlin Multiplatform LaTeX Rendering Engine")

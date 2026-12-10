@@ -22,8 +22,11 @@
 
 package com.hrm.latex.parser.component.handler
 
+import com.hrm.latex.parser.SymbolMap
+import com.hrm.latex.parser.ParseDiagnostic
 import com.hrm.latex.parser.component.LatexParserContext
 import com.hrm.latex.parser.component.LatexTokenStream
+import com.hrm.latex.parser.component.isScopeCloser
 import com.hrm.latex.parser.model.LatexNode
 import com.hrm.latex.parser.tokenizer.LatexToken
 
@@ -35,9 +38,11 @@ import com.hrm.latex.parser.tokenizer.LatexToken
 internal object ParseUtils {
 
     private val dimensionPattern = Regex(
-        """[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s*(?:em|ex|mu|pt|px|mm|cm|in|bp|pc|dd|cc|sp)""",
+        """[+-]?\s*(?:\d+(?:\.\d*)?|\.\d+)\s*(?:em|ex|mu|pt|px|mm|cm|in|bp|pc|dd|cc|sp)""",
         RegexOption.IGNORE_CASE
     )
+
+    fun isDimension(value: String): Boolean = dimensionPattern.matches(value)
 
     /**
      * 从节点中提取纯文本
@@ -46,9 +51,21 @@ internal object ParseUtils {
         return nodes.joinToString("") { node ->
             when (node) {
                 is LatexNode.Text -> node.content
+                is LatexNode.TextMode -> if (node.content.isEmpty()) node.text else extractText(node.content)
+                is LatexNode.TextAccent -> {
+                    val text = extractText(listOf(node.content))
+                    if (text.isEmpty()) "" else text.take(1).replace('ı', 'i').replace('ȷ', 'j') +
+                        node.accent.combining + text.drop(1)
+                }
                 is LatexNode.Group -> extractText(node.children)
+                is LatexNode.Style -> extractText(node.content)
                 is LatexNode.Space -> " "
-                is LatexNode.Symbol -> if (node.symbol == "prime") "'" else node.unicode
+                // Reconstruct command arguments (dimensions, ranges, keys) using source punctuation.
+                is LatexNode.Symbol -> when (node.symbol) {
+                    "prime" -> "'"
+                    "minus" -> "-"
+                    else -> node.unicode
+                }
                 is LatexNode.Superscript -> {
                     val primes = node.exponent.primeCount()
                     if (primes == null) "" else extractText(listOf(node.base)) + "'".repeat(primes)
@@ -69,12 +86,14 @@ internal object ParseUtils {
     /**
      * 从节点中提取颜色名称字符串
      */
-    fun extractColorName(node: LatexNode): String {
-        return when (node) {
-            is LatexNode.Text -> node.content
-            is LatexNode.Group -> extractText(node.children)
-            else -> "black"
-        }
+    fun extractColorName(node: LatexNode): String = extractArgumentText(node) ?: "black"
+
+    /** Text of a plain-text command argument: one character, a braced group or a `\verb` atom. */
+    fun extractArgumentText(node: LatexNode): String? = when (node) {
+        is LatexNode.Text -> node.content
+        is LatexNode.Group -> extractText(node.children)
+        is LatexNode.TextMode -> extractText(listOf(node))
+        else -> null
     }
 
     /**
@@ -112,15 +131,25 @@ internal object ParseUtils {
         return delimiterFromName(raw)
     }
 
-    fun delimiterFromName(raw: String): String = when (raw.removePrefix("\\")) {
+    fun delimiterFromName(raw: String): String = when (SymbolMap.canonicalName(raw.removePrefix("\\"))) {
         "." -> ""
-        "langle" -> "⟨"
-        "rangle" -> "⟩"
+        "langle", "lt" -> "⟨"
+        "rangle", "gt" -> "⟩"
+        "lparen" -> "("
+        "rparen" -> ")"
+        "lBrace" -> "⦃"
+        "rBrace" -> "⦄"
+        "ulcorner" -> "⌜"
+        "urcorner" -> "⌝"
+        "llcorner" -> "⌞"
+        "lrcorner" -> "⌟"
         "lfloor" -> "⌊"
         "rfloor" -> "⌋"
         "lceil" -> "⌈"
         "rceil" -> "⌉"
+        "llbracket" -> "⟦"
         "lgroup" -> "⟮"
+        "rrbracket" -> "⟧"
         "rgroup" -> "⟯"
         "lmoustache" -> "⎰"
         "rmoustache" -> "⎱"
@@ -133,26 +162,48 @@ internal object ParseUtils {
     }
 
     /**
-     * Parses a TeX dimension either in braces (`{1.2em}`) or in the usual
-     * unbraced form (`1.2em`). Leading whitespace is ignored.
+     * 读取花括号或裸尺寸。裸尺寸允许符号、数字和单位之间有空白，
+     * 单位后的源码属于下一项，即使它与单位共用同一个文本 token。
      */
-    fun parseDimension(ctx: LatexParserContext, stream: LatexTokenStream): String {
+    fun parseDimension(ctx: LatexParserContext, stream: LatexTokenStream, emptyDefault: String = "0pt"): String {
+        stream.skipWhitespace()
         if (stream.peek() is LatexToken.LeftBrace) {
-            val arg = ctx.parseArgument() ?: return "0pt"
-            return extractText(listOf(arg)).trim().ifEmpty { "0pt" }
+            val arg = ctx.parseArgument() ?: return emptyDefault
+            val raw = extractText(listOf(arg)).trim()
+            return if (isDimension(raw)) raw.filterNot { it.isWhitespace() } else raw.ifEmpty { emptyDefault }
         }
 
-        while (stream.peek() is LatexToken.Whitespace) stream.advance()
         val raw = buildString {
-            while (true) {
-                val token = stream.peek()
-                if (token !is LatexToken.Text) break
-                append(token.content)
+            val sign = stream.peek() as? LatexToken.Text
+            if (sign?.content == "+" || sign?.content == "-") {
+                append(sign.content)
                 stream.advance()
-                if (dimensionPattern.matches(toString())) break
+                stream.skipWhitespace()
+            }
+            var hasDot = false
+            while (true) {
+                val token = stream.peek() as? LatexToken.Text ?: break
+                if (token.literal) break
+                var length = 0
+                for (char in token.content) {
+                    if (char == '.' && !hasDot) hasDot = true
+                    else if (char !in '0'..'9') break
+                    length++
+                }
+                if (length == 0) break
+                append(stream.consumeTextPrefix(token, length).content)
+                if (length < token.content.length) break
+            }
+            if (any { it in '0'..'9' }) {
+                stream.skipWhitespace()
+                val unitToken = stream.peek() as? LatexToken.Text
+                val unit = unitToken?.content?.take(2).orEmpty()
+                if (isDimension(toString() + unit) && unitToken != null) {
+                    append(stream.consumeTextPrefix(unitToken, unit.length).content)
+                }
             }
         }
-        return dimensionPattern.find(raw)?.value ?: raw.ifEmpty { "0pt" }
+        return raw.ifEmpty { emptyDefault }
     }
 
     /**
@@ -221,20 +272,18 @@ internal object ParseUtils {
         return Triple(subscript, superscript, limitsMode)
     }
 
-    /**
-     * 解析直到条件满足的节点列表
-     */
-    fun parseUntil(ctx: LatexParserContext, stream: LatexTokenStream, condition: (LatexToken) -> Boolean): List<LatexNode> {
+    /** 方括号只在调用方需要可选参数时打开结构，普通数学列表的方括号仍是符号。 */
+    fun parseBracketedArgument(ctx: LatexParserContext, stream: LatexTokenStream): List<LatexNode>? {
+        val opening = stream.openOptionalArgument() ?: return null
         val nodes = mutableListOf<LatexNode>()
-        while (!stream.isEOF()) {
-            val token = stream.peek()
-            if (token != null && condition(token)) {
-                break
-            }
-            val node = ctx.parseExpression()
-            if (node != null) {
-                nodes.add(node)
-            }
+        while (!stream.isEOF() && stream.peek().let { it !is LatexToken.RightBracket && !it.isScopeCloser() }) {
+            ctx.parseExpression()?.let(nodes::add)
+        }
+        if (!stream.consumeClosing { it is LatexToken.RightBracket }) {
+            ctx.diagnostics.add(ParseDiagnostic(
+                opening.range, "Missing ] in optional argument",
+                ParseDiagnostic.Severity.ERROR, ParseDiagnostic.Category.MISSING_BRACKET
+            ))
         }
         return nodes
     }
@@ -243,37 +292,11 @@ internal object ParseUtils {
      * 解析脚本组 {_a^b}，返回 (sub, sup)
      */
     fun parseScriptGroup(ctx: LatexParserContext, stream: LatexTokenStream): Pair<LatexNode?, LatexNode?> {
-        if (stream.peek() !is LatexToken.LeftBrace) {
-            return Pair(null, null)
-        }
-        stream.advance() // consume '{'
-
         var sub: LatexNode? = null
         var sup: LatexNode? = null
-
-        while (!stream.isEOF() && stream.peek() !is LatexToken.RightBrace) {
-            when (stream.peek()) {
-                is LatexToken.Subscript -> {
-                    stream.advance()
-                    sub = ctx.parseFactor()
-                }
-                is LatexToken.Superscript -> {
-                    stream.advance()
-                    sup = ctx.parseFactor()
-                }
-                is LatexToken.Whitespace -> {
-                    stream.advance()
-                }
-                else -> {
-                    stream.advance()
-                }
-            }
+        readScriptGroup(ctx, stream) { superscript, content ->
+            if (superscript) sup = content else sub = content
         }
-
-        if (!stream.isEOF()) {
-            stream.advance() // consume '}'
-        }
-
         return Pair(sub, sup)
     }
 
@@ -281,42 +304,28 @@ internal object ParseUtils {
      * 从花括号 token 流中解析张量指标列表
      */
     fun parseTensorIndicesGroup(ctx: LatexParserContext, stream: LatexTokenStream): List<Pair<Boolean, LatexNode>> {
-        if (stream.peek() !is LatexToken.LeftBrace) {
-            return emptyList()
-        }
-        stream.advance() // consume '{'
-
         val indices = mutableListOf<Pair<Boolean, LatexNode>>()
+        readScriptGroup(ctx, stream) { superscript, content ->
+            if (content != null) indices.add(superscript to content)
+        }
+        return indices
+    }
 
-        while (!stream.isEOF() && stream.peek() !is LatexToken.RightBrace) {
-            when (stream.peek()) {
-                is LatexToken.Superscript -> {
-                    stream.advance()
-                    val content = ctx.parseFactor()
-                    if (content != null) {
-                        indices.add(Pair(true, content))
-                    }
-                }
-                is LatexToken.Subscript -> {
-                    stream.advance()
-                    val content = ctx.parseFactor()
-                    if (content != null) {
-                        indices.add(Pair(false, content))
-                    }
-                }
-                is LatexToken.Whitespace -> {
-                    stream.advance()
-                }
-                else -> {
-                    stream.advance()
-                }
+    /** 指标组只读取上下标项，遇到结束标记时交回拥有该标记的解析器。 */
+    private inline fun readScriptGroup(
+        ctx: LatexParserContext,
+        stream: LatexTokenStream,
+        accept: (superscript: Boolean, content: LatexNode?) -> Unit,
+    ) {
+        if (stream.peek() !is LatexToken.LeftBrace) return
+        stream.advance()
+        while (!stream.isEOF() && !stream.peek().isScopeCloser()) {
+            val marker = stream.advance()
+            if (marker is LatexToken.Superscript || marker is LatexToken.Subscript) {
+                val content = if (stream.peek().isScopeCloser()) null else ctx.parseFactor()
+                accept(marker is LatexToken.Superscript, content)
             }
         }
-
-        if (!stream.isEOF()) {
-            stream.advance() // consume '}'
-        }
-
-        return indices
+        stream.consumeClosing { it is LatexToken.RightBrace }
     }
 }

@@ -29,6 +29,11 @@ import com.hrm.latex.parser.tokenizer.LatexToken
  * 数学算子 & 运算符名称命令：\sin, \cos, \operatorname, \mathop, \bmod, \pmod, \mod, \dots
  */
 internal fun CommandRegistry.installOperatorHandlers() {
+    register("joinrel") { _, _, _ ->
+        LatexNode.MathClass(
+            listOf(LatexNode.HSpace("-3mu")), LatexNode.MathClass.AtomClass.REL
+        )
+    }
     fun normalizeMathOpArgument(node: LatexNode): LatexNode {
         if (node is LatexNode.Group) {
             val significant = node.children.filter {
@@ -54,40 +59,41 @@ internal fun CommandRegistry.installOperatorHandlers() {
         "sin", "cos", "tan", "cot", "sec", "csc",
         "arcsin", "arccos", "arctan",
         "sinh", "cosh", "tanh", "coth",
-        "ln", "log", "exp", "lg", "sgn", "lcm"
+        "ln", "log", "exp", "lg", "sgn", "lcm",
+        "arctg", "arcctg", "cosec", "cotg", "ctg", "cth", "tg", "ch", "sh", "th"
     )
 
     register(*standardOps) { cmdName, _, _ ->
         LatexNode.Operator(cmdName)
     }
 
+    register("dotsx") { _, _, _ ->
+        LatexNode.Group(listOf(LatexNode.Symbol("ldots", "…"), LatexNode.Space(LatexNode.Space.SpaceType.THIN)))
+    }
+
     // \operatorname{Name} / \operatorname*{Name}
-    register("operatorname") { _, ctx, stream ->
-        val starred = stream.peek().let {
+    register("operatorname", "operatornamewithlimits") { name, ctx, stream ->
+        val hasStar = stream.peek().let {
             it is LatexToken.Text && it.content == "*"
         }
-        if (starred) stream.advance()
+        if (hasStar) stream.advance()
 
         val arg = ctx.parseArgument() ?: return@register LatexNode.Text("\\operatorname")
-        val name = when (arg) {
-            is LatexNode.Text -> arg.content
-            is LatexNode.Group -> ParseUtils.extractText(arg.children)
-            else -> ""
-        }
-        if (name.isEmpty()) return@register LatexNode.Text("\\operatorname")
+        val operator = ParseUtils.extractArgumentText(arg) ?: ""
+        if (operator.isEmpty()) return@register LatexNode.Text("\\operatorname")
 
         val (sub, sup, limitsMode) = ParseUtils.parseScriptsAndLimits(ctx, stream)
 
         if (sub != null || sup != null) {
             LatexNode.BigOperator(
-                operator = name,
+                operator = operator,
                 subscript = sub,
                 superscript = sup,
                 limitsMode = limitsMode,
-                limitsInDisplay = starred
+                limitsInDisplay = hasStar || name == "operatornamewithlimits"
             )
         } else {
-            LatexNode.OperatorName(name)
+            LatexNode.OperatorName(operator)
         }
     }
 
@@ -140,12 +146,33 @@ internal fun CommandRegistry.installOperatorHandlers() {
     register("bmod") { _, _, _ ->
         LatexNode.ModOperator(null, LatexNode.ModOperator.ModStyle.BMOD)
     }
-    register("pmod") { _, ctx, _ ->
+    register("pmod", "pod") { command, ctx, _ ->
         val arg = ctx.parseArgument()
-        LatexNode.ModOperator(arg, LatexNode.ModOperator.ModStyle.PMOD)
+        val style = if (command == "pmod") LatexNode.ModOperator.ModStyle.PMOD else LatexNode.ModOperator.ModStyle.POD
+        LatexNode.ModOperator(arg, style)
     }
     register("mod") { _, _, _ ->
         LatexNode.ModOperator(null, LatexNode.ModOperator.ModStyle.MOD)
+    }
+
+    val afterDots = setOf(")", "]", "rbrack", "}", "rbrace", "rangle", "rceil", "rfloor",
+        "rgroup", "rmoustache", "right", "bigr", "Bigr", "biggr", "Biggr", ";", ".", ",")
+    register("dotsb", "dotsm", "dotsc", "dotso", "dotsi") { name, _, stream ->
+        val baseline = name == "dotsc" || name == "dotso"
+        val dots = if (baseline) LatexNode.Symbol("ldots", "…") else LatexNode.Symbol("cdots", "⋯")
+        val next = when (val token = stream.peekSkipping { it is LatexToken.Whitespace }) {
+            is LatexToken.Text -> token.content
+            is LatexToken.Command -> token.name
+            is LatexToken.RightBracket -> "]"
+            is LatexToken.MathShift -> "$"
+            else -> null
+        }
+        val extraSpace = (next in afterDots || next == "$") && !(name == "dotsc" && next == ",")
+        if (!extraSpace && name != "dotsi") dots else LatexNode.Group(buildList {
+            if (name == "dotsi") add(LatexNode.Space(LatexNode.Space.SpaceType.NEGATIVE_THIN))
+            add(dots)
+            if (extraSpace) add(LatexNode.Space(LatexNode.Space.SpaceType.THIN))
+        })
     }
 
     // 自适应省略号 \dots

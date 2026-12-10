@@ -23,6 +23,7 @@
 package com.hrm.latex.parser.component.handler
 
 import com.hrm.latex.parser.model.LatexNode
+import com.hrm.latex.parser.tokenizer.LatexToken
 
 /**
  * 装饰命令：\hat, \vec, \overline, \cancel, 等
@@ -31,13 +32,16 @@ internal fun CommandRegistry.installAccentHandlers() {
     val accentMapping = mapOf(
         "hat" to LatexNode.Accent.AccentType.HAT,
         "tilde" to LatexNode.Accent.AccentType.TILDE,
-        "widetilde" to LatexNode.Accent.AccentType.TILDE,
+        "widetilde" to LatexNode.Accent.AccentType.WIDETILDE,
         "bar" to LatexNode.Accent.AccentType.OVERLINE,
         "overline" to LatexNode.Accent.AccentType.OVERLINE,
         "underline" to LatexNode.Accent.AccentType.UNDERLINE,
         "dot" to LatexNode.Accent.AccentType.DOT,
         "ddot" to LatexNode.Accent.AccentType.DDOT,
         "dddot" to LatexNode.Accent.AccentType.DDDOT,
+        "ddddot" to LatexNode.Accent.AccentType.DDDDOT,
+        "centernot" to LatexNode.Accent.AccentType.CENTER_NOT,
+        "slashed" to LatexNode.Accent.AccentType.SLASHED,
         "vec" to LatexNode.Accent.AccentType.VEC,
         "overbrace" to LatexNode.Accent.AccentType.OVERBRACE,
         "underbrace" to LatexNode.Accent.AccentType.UNDERBRACE,
@@ -61,12 +65,37 @@ internal fun CommandRegistry.installAccentHandlers() {
         "underrightarrow" to LatexNode.Accent.AccentType.UNDERRIGHTARROW,
         "overparen" to LatexNode.Accent.AccentType.OVERPAREN,
         "underparen" to LatexNode.Accent.AccentType.UNDERPAREN,
+        "Overrightarrow" to LatexNode.Accent.AccentType.OVER_RIGHT_DOUBLE,
+        "overleftharpoon" to LatexNode.Accent.AccentType.OVER_LEFT_HARPOON,
+        "overrightharpoon" to LatexNode.Accent.AccentType.OVER_RIGHT_HARPOON,
+        "underleftrightarrow" to LatexNode.Accent.AccentType.UNDER_BOTH_ARROWS,
+        "overgroup" to LatexNode.Accent.AccentType.OVER_GROUP,
+        "undergroup" to LatexNode.Accent.AccentType.UNDER_GROUP,
+        "overlinesegment" to LatexNode.Accent.AccentType.OVER_SEGMENT,
+        "underlinesegment" to LatexNode.Accent.AccentType.UNDER_SEGMENT,
+        "utilde" to LatexNode.Accent.AccentType.UNDER_TILDE,
     )
 
+    register("skew") { _, ctx, stream ->
+        val amount = ctx.parseArgument()?.let { ParseUtils.extractText(listOf(it)).toFloatOrNull() }
+            ?.takeIf { it.isFinite() }
+            ?: 0f
+        // Keep both arguments as tokens so aliases and user-defined accent macros work too.
+        val command = stream.readArgumentTokens()
+        val argument = stream.readArgumentTokens()
+        val range = stream.peek(-1)?.range ?: return@register LatexNode.Text("")
+        stream.insert(command + LatexToken.LeftBrace(range) + argument + LatexToken.RightBrace(range))
+        val accented = ctx.parseArgument() ?: LatexNode.Text("")
+        if (accented is LatexNode.Accent) accented.copy(skewMu = accented.skewMu + amount / 2f)
+        else accented
+    }
     for ((cmd, accentType) in accentMapping) {
         register(cmd) { _, ctx, _ ->
             val content = ctx.parseArgument() ?: LatexNode.Text("")
             LatexNode.Accent(content, accentType)
         }
+    }
+    register("underbar") { _, ctx, _ ->
+        LatexNode.Accent(ctx.parseTextArgument() ?: LatexNode.Text(""), LatexNode.Accent.AccentType.UNDERLINE)
     }
 }

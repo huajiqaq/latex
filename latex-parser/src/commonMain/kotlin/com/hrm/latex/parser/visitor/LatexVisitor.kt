@@ -31,9 +31,12 @@ import com.hrm.latex.parser.model.LatexNode
  */
 interface LatexVisitor<T> {
     fun visitDocument(node: LatexNode.Document): T
+    fun visitHtml(node: LatexNode.Html): T = visitGroup(LatexNode.Group(node.content, node.sourceRange))
+    fun visitInlineImage(node: LatexNode.InlineImage): T = visitText(LatexNode.Text(node.alt, node.sourceRange))
     fun visitText(node: LatexNode.Text): T
     fun visitCommand(node: LatexNode.Command): T
     fun visitEnvironment(node: LatexNode.Environment): T
+    fun visitProofTree(node: LatexNode.ProofTree): T = visitGroup(LatexNode.Group(node.children(), node.sourceRange))
     fun visitGroup(node: LatexNode.Group): T
     fun visitSuperscript(node: LatexNode.Superscript): T
     fun visitSubscript(node: LatexNode.Subscript): T
@@ -49,6 +52,7 @@ interface LatexVisitor<T> {
     fun visitDelimited(node: LatexNode.Delimited): T
     fun visitManualSizedDelimiter(node: LatexNode.ManualSizedDelimiter): T
     fun visitAccent(node: LatexNode.Accent): T
+    fun visitTextAccent(node: LatexNode.TextAccent): T
     fun visitExtensibleArrow(node: LatexNode.ExtensibleArrow): T
     fun visitStack(node: LatexNode.Stack): T
     fun visitStyle(node: LatexNode.Style): T
@@ -100,6 +104,12 @@ interface LatexVisitor<T> {
     fun visitTextDirection(node: LatexNode.TextDirection): T
 }
 
+/** Optional CD dispatch without adding methods to the original visitor interface. */
+interface CommutativeDiagramVisitor<T> : LatexVisitor<T> {
+    fun visitCommutativeDiagram(node: LatexNode.CommutativeDiagram): T
+    fun visitDiagramConnector(node: LatexNode.DiagramConnector): T
+}
+
 /**
  * 默认访问者实现，提供默认行为
  *
@@ -108,9 +118,16 @@ interface LatexVisitor<T> {
  *
  * 如果只需按类别处理（叶节点 vs 容器节点），推荐使用 [SimpleLatexVisitor]。
  */
-abstract class BaseLatexVisitor<T> : LatexVisitor<T> {
+abstract class BaseLatexVisitor<T> : CommutativeDiagramVisitor<T> {
     
     protected abstract fun defaultVisit(node: LatexNode): T
+
+    override fun visitHtml(node: LatexNode.Html): T {
+        node.content.forEach { visit(it) }
+        return defaultVisit(node)
+    }
+
+    override fun visitInlineImage(node: LatexNode.InlineImage): T = defaultVisit(node)
     
     override fun visitDocument(node: LatexNode.Document): T {
         node.children.forEach { visit(it) }
@@ -126,6 +143,11 @@ abstract class BaseLatexVisitor<T> : LatexVisitor<T> {
     
     override fun visitEnvironment(node: LatexNode.Environment): T {
         node.content.forEach { visit(it) }
+        return defaultVisit(node)
+    }
+
+    override fun visitProofTree(node: LatexNode.ProofTree): T {
+        node.children().forEach { visit(it) }
         return defaultVisit(node)
     }
     
@@ -165,6 +187,17 @@ abstract class BaseLatexVisitor<T> : LatexVisitor<T> {
         return defaultVisit(node)
     }
     
+    override fun visitCommutativeDiagram(node: LatexNode.CommutativeDiagram): T {
+        node.rows.forEach { row -> row.forEach { visit(it) } }
+        return defaultVisit(node)
+    }
+
+    override fun visitDiagramConnector(node: LatexNode.DiagramConnector): T {
+        node.firstLabel?.let { visit(it) }
+        node.secondLabel?.let { visit(it) }
+        return defaultVisit(node)
+    }
+
     override fun visitArray(node: LatexNode.Array): T {
         node.rows.forEach { row ->
             row.forEach { cell -> visit(cell) }
@@ -190,6 +223,11 @@ abstract class BaseLatexVisitor<T> : LatexVisitor<T> {
     override fun visitManualSizedDelimiter(node: LatexNode.ManualSizedDelimiter): T = defaultVisit(node)
     
     override fun visitAccent(node: LatexNode.Accent): T {
+        visit(node.content)
+        return defaultVisit(node)
+    }
+
+    override fun visitTextAccent(node: LatexNode.TextAccent): T {
         visit(node.content)
         return defaultVisit(node)
     }
@@ -495,7 +533,7 @@ abstract class BaseLatexVisitor<T> : LatexVisitor<T> {
  * 所有 visit 方法默认行为：先递归遍历 [LatexNode.children]，再调用 [defaultVisit]。
  * 可选择性覆盖特定 visit 方法以定制特定节点的行为。
  */
-abstract class SimpleLatexVisitor<T> : LatexVisitor<T> {
+abstract class SimpleLatexVisitor<T> : CommutativeDiagramVisitor<T> {
 
     protected abstract fun defaultVisit(node: LatexNode): T
 
@@ -514,15 +552,20 @@ abstract class SimpleLatexVisitor<T> : LatexVisitor<T> {
 
     // 所有 visit 方法默认委托到 visitChildren（自动遍历 node.children()）
     override fun visitDocument(node: LatexNode.Document): T = visitChildren(node)
+    override fun visitHtml(node: LatexNode.Html): T = visitChildren(node)
+    override fun visitInlineImage(node: LatexNode.InlineImage): T = defaultVisit(node)
     override fun visitText(node: LatexNode.Text): T = visitChildren(node)
     override fun visitCommand(node: LatexNode.Command): T = visitChildren(node)
     override fun visitEnvironment(node: LatexNode.Environment): T = visitChildren(node)
+    override fun visitProofTree(node: LatexNode.ProofTree): T = visitChildren(node)
     override fun visitGroup(node: LatexNode.Group): T = visitChildren(node)
     override fun visitSuperscript(node: LatexNode.Superscript): T = visitChildren(node)
     override fun visitSubscript(node: LatexNode.Subscript): T = visitChildren(node)
     override fun visitFraction(node: LatexNode.Fraction): T = visitChildren(node)
     override fun visitRoot(node: LatexNode.Root): T = visitChildren(node)
     override fun visitMatrix(node: LatexNode.Matrix): T = visitChildren(node)
+    override fun visitCommutativeDiagram(node: LatexNode.CommutativeDiagram): T = visitChildren(node)
+    override fun visitDiagramConnector(node: LatexNode.DiagramConnector): T = visitChildren(node)
     override fun visitArray(node: LatexNode.Array): T = visitChildren(node)
     override fun visitSpace(node: LatexNode.Space): T = visitChildren(node)
     override fun visitHSpace(node: LatexNode.HSpace): T = visitChildren(node)
@@ -532,6 +575,7 @@ abstract class SimpleLatexVisitor<T> : LatexVisitor<T> {
     override fun visitDelimited(node: LatexNode.Delimited): T = visitChildren(node)
     override fun visitManualSizedDelimiter(node: LatexNode.ManualSizedDelimiter): T = visitChildren(node)
     override fun visitAccent(node: LatexNode.Accent): T = visitChildren(node)
+    override fun visitTextAccent(node: LatexNode.TextAccent): T = visitChildren(node)
     override fun visitExtensibleArrow(node: LatexNode.ExtensibleArrow): T = visitChildren(node)
     override fun visitStack(node: LatexNode.Stack): T = visitChildren(node)
     override fun visitStyle(node: LatexNode.Style): T = visitChildren(node)

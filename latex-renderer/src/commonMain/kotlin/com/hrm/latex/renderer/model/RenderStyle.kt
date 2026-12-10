@@ -27,6 +27,7 @@ import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -209,10 +210,16 @@ data class LatexConfig(
     /**
      * 是否启用 NodeLayout 缓存。
      *
-     * 启用后，相同 AST 子树 + 相同 RenderContext 的测量结果会被缓存复用，
-     * 避免重复测量，适用于长公式、编辑器实时预览等频繁重绘场景。
+     * 启用后，增量解析保留的 AST 节点实例在样式和测量环境相同时复用布局。
+     * 缓存键不递归哈希 AST 或字体字节；内容相同的新节点实例会重新测量。
+     * 编号、引用及其祖先不缓存，其纯子节点仍可复用。
      *
-     * 默认关闭。建议在 WYSIWYG 编辑器或增量输入场景中开启。
+     * 默认关闭。适用于 WYSIWYG 编辑器或增量输入；静态展示已有整式 remember。
+     * 外部使用方须在自己的设备、公式数据和更新模式下，对比开启与关闭后的
+     * 首次测量、重复测量、滚动帧时间和内存分配，确认有收益后再开启。
+     * 缓存并不保证提速，桌面基准结果不能替代目标设备上的性能验证。
+     * AST 列表和字体字节应视为不可变资源，更新时替换相应实例。
+     * 自定义字体若由同一解析器异步更新，应关闭此缓存或在加载完成后替换字体资源实例。
      *
      * 使用示例：
      * ```kotlin
@@ -220,7 +227,49 @@ data class LatexConfig(
      * ```
      */
     val enableLayoutCache: Boolean = false,
-)
+    /**
+     * 公式字体集，同时用于渲染、测量、编辑器和导出。
+     *
+     * null 表示在 Compose 入口按需加载可选 KaTeX 资源；成功后自动刷新公式，
+     * 缺失或加载失败时使用系统字体，进程内不再重试。显式传入时不会加载默认字体资源。
+     */
+    val fontFamilies: LatexFontFamilies? = null,
+    /** 供 \includegraphics 查找的已解码图片。内容变化时传入新的映射。 */
+    val images: Map<String, ImageBitmap> = emptyMap(),
+    /** 显式数学度量与 [fontFamilies] 配套使用；null 保持 KaTeX 默认排版。切换字体时替换两者。 */
+    val mathFontProvider: MathFontProvider? = null,
+) {
+    // 已发布 Markdown 的字节码调用旧默认构造桥，添加 provider 不能移除该签名。
+    @Deprecated("Binary compatibility with configurations before mathFontProvider", level = DeprecationLevel.HIDDEN)
+    constructor(
+        fontSize: TextUnit = 20.sp,
+        theme: LatexTheme = LatexTheme.auto(),
+        lineBreaking: LineBreakingConfig = LineBreakingConfig(),
+        highlight: HighlightConfig = HighlightConfig(),
+        accessibilityEnabled: Boolean = false,
+        onNodeClick: ((Int, Int, String) -> Unit)? = null,
+        onHyperlinkClick: ((String) -> Unit)? = null,
+        enableLayoutCache: Boolean = false,
+        fontFamilies: LatexFontFamilies? = null,
+        images: Map<String, ImageBitmap> = emptyMap(),
+    ) : this(fontSize, theme, lineBreaking, highlight, accessibilityEnabled, onNodeClick,
+        onHyperlinkClick, enableLayoutCache, fontFamilies, images, mathFontProvider = null)
+
+    @Deprecated("Binary compatibility with configurations before mathFontProvider", level = DeprecationLevel.HIDDEN)
+    fun copy(
+        fontSize: TextUnit = this.fontSize,
+        theme: LatexTheme = this.theme,
+        lineBreaking: LineBreakingConfig = this.lineBreaking,
+        highlight: HighlightConfig = this.highlight,
+        accessibilityEnabled: Boolean = this.accessibilityEnabled,
+        onNodeClick: ((Int, Int, String) -> Unit)? = this.onNodeClick,
+        onHyperlinkClick: ((String) -> Unit)? = this.onHyperlinkClick,
+        enableLayoutCache: Boolean = this.enableLayoutCache,
+        fontFamilies: LatexFontFamilies? = this.fontFamilies,
+        images: Map<String, ImageBitmap> = this.images,
+    ): LatexConfig = copy(fontSize, theme, lineBreaking, highlight, accessibilityEnabled, onNodeClick,
+        onHyperlinkClick, enableLayoutCache, fontFamilies, images, mathFontProvider = mathFontProvider)
+}
 
 /**
  * line breaking configuration
@@ -238,8 +287,8 @@ data class LineBreakingConfig(
  *
  * 影响字号缩放和间距行为：
  * - DISPLAY/TEXT: 全尺寸，MEDIUM/THICK 间距生效
- * - SCRIPT: 0.7x 缩放，MEDIUM/THICK 间距降为 0
- * - SCRIPT_SCRIPT: 0.5x 缩放，MEDIUM/THICK 间距降为 0
+ * - SCRIPT: 字体指定比例（默认 0.7x），仅保留与 Op 相邻的指定薄间距
+ * - SCRIPT_SCRIPT: 字体指定比例（默认 0.5x），使用同一紧间距表
  */
 enum class MathStyle(val scriptLevel: Int) {
     DISPLAY(0),
@@ -253,6 +302,12 @@ enum class MathStyle(val scriptLevel: Int) {
         DISPLAY, TEXT -> 1.0f
         SCRIPT -> MathConstants.SCRIPT_SCALE
         SCRIPT_SCRIPT -> MathConstants.SCRIPT_SCRIPT_SCALE
+    }
+
+    internal fun scaleFactor(provider: MathFontProvider?): Float {
+        if (!isScript) return 1f
+        return provider?.scriptScaleFactor(scriptLevel)?.takeIf { it.isFinite() && it > 0f }
+            ?: scaleFactor()
     }
 
     /** 进入上下标时的样式转换 */
@@ -308,6 +363,8 @@ internal data class LayoutHints(
     val maxLineWidth: Float? = null,
     /** 是否启用自动断行 */
     val lineBreakingEnabled: Boolean = false,
+    /** 严格排布二维子项时，Compose 文本保留实测行框，不按字形表再精裁。 */
+    val keepTextLineBox: Boolean = false,
 )
 
 /**
@@ -338,6 +395,8 @@ internal data class RenderContext(
     val fontVariant: FontVariant = FontVariant.NORMAL,
     val fontFamilies: LatexFontFamilies? = null,
     val isVariantFontFamily: Boolean = false,
+    val smallCaps: Boolean = false,
+    val inTextMode: Boolean = false,
     // ── 布局提示 ──
     val layoutHints: LayoutHints = LayoutHints(),
     // ── 排版参数 ──
@@ -346,6 +405,7 @@ internal data class RenderContext(
     val equationNumbering: com.hrm.latex.renderer.layout.EquationNumberingState? = null,
     // ── 文本方向 ──
     val textDirection: TextDirection = TextDirection.LTR,
+    val images: Map<String, ImageBitmap> = emptyMap(),
 ) {
     /**
      * 缓存的 TextStyle，避免每次 textStyle() 调用都创建新对象。
@@ -367,7 +427,7 @@ internal data class RenderContext(
  * 从外部配置创建初始上下文
  *
  * @param isDark 当前环境是否为深色模式，仅在 `LatexTheme.auto(...)` 时参与主题解析
- * @param fontFamilies 内置 KaTeX TTF 字体家族
+ * @param fontFamilies 已在 Compose 入口解析的默认字体家族；配置中的显式字体优先
  * @param provider 预创建的 MathFontProvider（由调用方缓存，避免每次重组创建新实例）
  */
 internal fun LatexConfig.toContext(
@@ -384,22 +444,26 @@ internal fun LatexConfig.toContext(
 
     val resolvedErrorColor = if (isDark) Color(0xFFFF6666) else Color(0xFFCC0000)
 
-    // 使用调用方传入的 provider（已缓存），或按需创建（兼容旧调用路径）
-    val resolvedProvider = provider ?: MathFontProviderFactory.create(fontFamilies)
+    val resolvedFontFamilies = this.fontFamilies ?: fontFamilies
+    // 仅复用与最终字体集一致的 provider，避免同步测量/导出覆盖字体时混用度量。
+    val resolvedProvider = mathFontProvider
+        ?: provider?.takeIf { resolvedFontFamilies == fontFamilies }
+        ?: MathFontProviderFactory.create(resolvedFontFamilies)
 
     return RenderContext(
         fontSize = fontSize,
         baseFontSize = fontSize,
         color = resolvedColor,
         errorColor = resolvedErrorColor,
-        fontFamily = fontFamilies.main,
-        fontFamilies = fontFamilies,
+        fontFamily = resolvedFontFamilies.main,
+        fontFamilies = resolvedFontFamilies,
         isVariantFontFamily = false,
         layoutHints = LayoutHints(
             maxLineWidth = if (lineBreaking.enabled) lineBreaking.maxWidth else null,
             lineBreakingEnabled = lineBreaking.enabled,
         ),
-        mathFontProvider = resolvedProvider
+        mathFontProvider = resolvedProvider,
+        images = images,
     )
 }
 
@@ -418,7 +482,7 @@ internal fun RenderContext.textStyle(): TextStyle = cachedTextStyle
 internal fun RenderContext.toScriptStyle(isSubscript: Boolean = false): RenderContext {
     val newStyle = mathStyle.toScript()
     return copy(
-        fontSize = fontSize * (newStyle.scaleFactor() / mathStyle.scaleFactor()),
+        fontSize = fontSize * (newStyle.scaleFactor(mathFontProvider) / mathStyle.scaleFactor(mathFontProvider)),
         mathStyle = newStyle,
         isCramped = isCramped || isSubscript
     )
@@ -430,7 +494,7 @@ internal fun RenderContext.toScriptStyle(isSubscript: Boolean = false): RenderCo
 internal fun RenderContext.toFractionChildStyle(isDenominator: Boolean = false): RenderContext {
     val newStyle = mathStyle.toFractionChild()
     return copy(
-        fontSize = fontSize * (newStyle.scaleFactor() / mathStyle.scaleFactor()),
+        fontSize = fontSize * (newStyle.scaleFactor(mathFontProvider) / mathStyle.scaleFactor(mathFontProvider)),
         mathStyle = newStyle,
         isCramped = isCramped || isDenominator
     )
@@ -442,7 +506,7 @@ internal fun RenderContext.toFractionChildStyle(isDenominator: Boolean = false):
 internal fun RenderContext.toLimitStyle(isLowerLimit: Boolean = false): RenderContext {
     val newStyle = mathStyle.toLimit()
     return copy(
-        fontSize = fontSize * (newStyle.scaleFactor() / mathStyle.scaleFactor()),
+        fontSize = fontSize * (newStyle.scaleFactor(mathFontProvider) / mathStyle.scaleFactor(mathFontProvider)),
         mathStyle = newStyle,
         isCramped = isCramped || isLowerLimit
     )
@@ -460,7 +524,8 @@ internal fun RenderContext.applyStyle(styleType: LatexNode.Style.StyleType): Ren
     val families = fontFamilies
 
     return when (styleType) {
-        LatexNode.Style.StyleType.BOLD -> copy(
+        LatexNode.Style.StyleType.BOLD,
+        LatexNode.Style.StyleType.LEGACY_BOLD -> copy(
             fontWeight = FontWeight.Bold,
             fontStyle = FontStyle.Normal,
             fontFamily = families?.main ?: fontFamily,
@@ -469,24 +534,61 @@ internal fun RenderContext.applyStyle(styleType: LatexNode.Style.StyleType): Ren
 
         LatexNode.Style.StyleType.BOLD_SYMBOL -> copy(fontWeight = FontWeight.Bold)
 
-        LatexNode.Style.StyleType.ITALIC -> copy(
+        LatexNode.Style.StyleType.MATH_NORMAL -> copy(fontWeight = null, fontStyle = null,
+            fontFamily = families?.main ?: fontFamily, fontVariant = FontVariant.NORMAL, isVariantFontFamily = false)
+
+        LatexNode.Style.StyleType.ITALIC,
+        LatexNode.Style.StyleType.LEGACY_ITALIC -> copy(
             fontStyle = FontStyle.Italic,
             fontFamily = families?.main ?: fontFamily,
             isVariantFontFamily = false
         )
-        LatexNode.Style.StyleType.ROMAN -> copy(
+        LatexNode.Style.StyleType.ROMAN,
+        LatexNode.Style.StyleType.LEGACY_ROMAN -> copy(
             fontStyle = FontStyle.Normal,
             fontFamily = families?.main ?: fontFamily,
             isVariantFontFamily = false
         )
 
-        LatexNode.Style.StyleType.SANS_SERIF -> copy(
+        LatexNode.Style.StyleType.TEXT_ROMAN -> withTextFamily(families?.main)
+        LatexNode.Style.StyleType.TEXT_SANS_SERIF -> withTextFamily(families?.sansSerif)
+        LatexNode.Style.StyleType.TEXT_MONOSPACE -> withTextFamily(families?.monospace)
+        LatexNode.Style.StyleType.TEXT_BOLD -> copy(fontWeight = FontWeight.Bold, fontStyle = fontStyle ?: FontStyle.Normal)
+        LatexNode.Style.StyleType.TEXT_MEDIUM -> copy(fontWeight = FontWeight.Normal, fontStyle = fontStyle ?: FontStyle.Normal)
+        LatexNode.Style.StyleType.TEXT_ITALIC,
+        LatexNode.Style.StyleType.TEXT_SLANTED -> copy(fontStyle = FontStyle.Italic)
+        LatexNode.Style.StyleType.TEXT_UPRIGHT -> copy(
+            fontStyle = FontStyle.Normal,
+            smallCaps = smallCaps && fontStyle == FontStyle.Italic
+        )
+        LatexNode.Style.StyleType.TEXT_STRAIGHTEN -> copy(fontStyle = FontStyle.Normal)
+        LatexNode.Style.StyleType.TEXT_EMPHASIS -> copy(
+            fontStyle = if (fontStyle == FontStyle.Italic) FontStyle.Normal else FontStyle.Italic
+        )
+        LatexNode.Style.StyleType.TEXT_INHERIT_SLOPE -> copy(fontStyle = fontStyle ?: FontStyle.Normal)
+        LatexNode.Style.StyleType.SMALL_CAPS -> copy(smallCaps = true)
+        LatexNode.Style.StyleType.TEXT_UPPER_LOWER_CASE -> copy(smallCaps = false, fontStyle = fontStyle ?: FontStyle.Normal)
+        LatexNode.Style.StyleType.TEXT_NORMAL_SHAPE -> copy(fontStyle = FontStyle.Normal, smallCaps = false)
+        LatexNode.Style.StyleType.TEXT_NORMAL,
+        LatexNode.Style.StyleType.LEGACY_SMALL_CAPS,
+        LatexNode.Style.StyleType.LEGACY_SLANTED -> copy(
+            fontFamily = families?.main ?: fontFamily,
+            fontWeight = FontWeight.Normal,
+            fontStyle = if (styleType == LatexNode.Style.StyleType.LEGACY_SLANTED) FontStyle.Italic else FontStyle.Normal,
+            fontVariant = FontVariant.NORMAL,
+            isVariantFontFamily = false,
+            smallCaps = styleType == LatexNode.Style.StyleType.LEGACY_SMALL_CAPS
+        )
+
+        LatexNode.Style.StyleType.SANS_SERIF,
+        LatexNode.Style.StyleType.LEGACY_SANS_SERIF -> copy(
             fontFamily = families?.sansSerif ?: fontFamily,
             fontStyle = FontStyle.Normal,
             isVariantFontFamily = false
         )
 
-        LatexNode.Style.StyleType.MONOSPACE -> copy(
+        LatexNode.Style.StyleType.MONOSPACE,
+        LatexNode.Style.StyleType.LEGACY_MONOSPACE -> copy(
             fontFamily = families?.monospace ?: fontFamily,
             fontStyle = FontStyle.Normal,
             isVariantFontFamily = false
@@ -534,6 +636,13 @@ internal fun RenderContext.applyStyle(styleType: LatexNode.Style.StyleType): Ren
     }
 }
 
+private fun RenderContext.withTextFamily(family: FontFamily?): RenderContext = copy(
+    fontFamily = family ?: fontFamily,
+    fontStyle = fontStyle ?: FontStyle.Normal,
+    fontVariant = FontVariant.NORMAL,
+    isVariantFontFamily = false
+)
+
 /**
  * 应用数学模式（内部命令触发）
  */
@@ -553,7 +662,7 @@ internal fun RenderContext.applyMathStyle(mathStyleType: LatexNode.MathStyle.Mat
         LatexNode.MathStyle.MathStyleType.CRAMPED -> mathStyle
     }
 
-    val scaleFactor = newMode.scaleFactor() / mathStyle.scaleFactor()
+    val scaleFactor = newMode.scaleFactor(mathFontProvider) / mathStyle.scaleFactor(mathFontProvider)
 
     return copy(
         fontSize = fontSize * scaleFactor,
@@ -571,6 +680,7 @@ internal fun RenderContext.applyMathStyle(mathStyleType: LatexNode.MathStyle.Mat
 internal fun RenderContext.applyFontSize(sizeType: LatexNode.FontSize.SizeType): RenderContext {
     val scale = when (sizeType) {
         LatexNode.FontSize.SizeType.TINY -> 0.5f
+        LatexNode.FontSize.SizeType.SIX_POINT -> 0.6f
         LatexNode.FontSize.SizeType.SCRIPT_SIZE -> 0.7f
         LatexNode.FontSize.SizeType.FOOTNOTE_SIZE -> 0.8f
         LatexNode.FontSize.SizeType.SMALL -> 0.9f
@@ -581,5 +691,5 @@ internal fun RenderContext.applyFontSize(sizeType: LatexNode.FontSize.SizeType):
         LatexNode.FontSize.SizeType.HUGE -> 2.074f
         LatexNode.FontSize.SizeType.HUGE_2 -> 2.488f
     }
-    return copy(fontSize = baseFontSize * scale * mathStyle.scaleFactor())
+    return copy(fontSize = baseFontSize * scale * mathStyle.scaleFactor(mathFontProvider))
 }

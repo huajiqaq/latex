@@ -65,6 +65,10 @@ class AccessibilityVisitor : BaseLatexVisitor<String>() {
 
     override fun visitText(node: LatexNode.Text): String = node.content
 
+    override fun visitHtml(node: LatexNode.Html): String = node.content.joinToString(" ") { visit(it) }.collapseSpaces()
+
+    override fun visitInlineImage(node: LatexNode.InlineImage): String = node.alt
+
     override fun visitInlineMath(node: LatexNode.InlineMath): String = node.children.joinToString(" ") { visit(it) }.collapseSpaces()
     override fun visitDisplayMath(node: LatexNode.DisplayMath): String = node.children.joinToString(" ") { visit(it) }.collapseSpaces()
 
@@ -123,6 +127,29 @@ class AccessibilityVisitor : BaseLatexVisitor<String>() {
         return "${bracket}$rows by $cols matrix: $body"
     }
 
+    override fun visitCommutativeDiagram(node: LatexNode.CommutativeDiagram): String =
+        "commutative diagram: " + node.rows.mapIndexed { index, row ->
+            "row ${index + 1}: " + row.map { visit(it) }.filter { it.isNotBlank() }.joinToString(", ")
+        }.joinToString("; ")
+
+    override fun visitDiagramConnector(node: LatexNode.DiagramConnector): String {
+        val direction = when (node.kind) {
+            LatexNode.DiagramConnector.Kind.RIGHT -> "right arrow"
+            LatexNode.DiagramConnector.Kind.LEFT -> "left arrow"
+            LatexNode.DiagramConnector.Kind.UP -> "up arrow"
+            LatexNode.DiagramConnector.Kind.DOWN -> "down arrow"
+            LatexNode.DiagramConnector.Kind.HORIZONTAL_EQUAL -> "horizontal double line"
+            LatexNode.DiagramConnector.Kind.VERTICAL_EQUAL -> "vertical double line"
+            LatexNode.DiagramConnector.Kind.NONE -> "no connector"
+        }
+        val vertical = node.kind == LatexNode.DiagramConnector.Kind.UP || node.kind == LatexNode.DiagramConnector.Kind.DOWN
+        return buildString {
+            append(direction)
+            node.firstLabel?.let { append(if (vertical) ", left: " else ", above: ").append(visit(it)) }
+            node.secondLabel?.let { append(if (vertical) ", right: " else ", below: ").append(visit(it)) }
+        }
+    }
+
     override fun visitArray(node: LatexNode.Array): String {
         val body = node.rows.mapIndexed { i, row ->
             "row ${i + 1}: " + row.joinToString(", ") { visit(it) }
@@ -134,11 +161,20 @@ class AccessibilityVisitor : BaseLatexVisitor<String>() {
         return symbolName(node.symbol, node.unicode)
     }
 
+    override fun visitProofTree(node: LatexNode.ProofTree): String {
+        val conclusion = visit(node.conclusion)
+        if (node.premises.isEmpty()) return conclusion
+        val premises = node.premises.joinToString(" and ") { visit(it) }
+        val labels = listOfNotNull(node.leftLabel, node.rightLabel).joinToString(" and ") { visit(it) }
+        return if (labels.isEmpty()) "given $premises, therefore $conclusion"
+        else "given $premises, by $labels, therefore $conclusion"
+    }
+
     override fun visitOperator(node: LatexNode.Operator): String = node.op
 
     override fun visitSpace(node: LatexNode.Space): String = " "
 
-    override fun visitHSpace(node: LatexNode.HSpace): String = " "
+    override fun visitHSpace(node: LatexNode.HSpace): String = if (node.breakHint == null) " " else ""
 
     override fun visitNewLine(node: LatexNode.NewLine): String = "; "
 
@@ -158,6 +194,7 @@ class AccessibilityVisitor : BaseLatexVisitor<String>() {
         val accent = when (node.accentType) {
             LatexNode.Accent.AccentType.HAT -> "hat"
             LatexNode.Accent.AccentType.TILDE -> "tilde"
+            LatexNode.Accent.AccentType.WIDETILDE -> "wide tilde"
             LatexNode.Accent.AccentType.BAR -> "bar"
             LatexNode.Accent.AccentType.DOT -> "dot"
             LatexNode.Accent.AccentType.DDOT -> "double dot"
@@ -173,6 +210,18 @@ class AccessibilityVisitor : BaseLatexVisitor<String>() {
             LatexNode.Accent.AccentType.BCANCEL -> "back-canceled"
             LatexNode.Accent.AccentType.XCANCEL -> "cross-canceled"
             LatexNode.Accent.AccentType.DDDOT -> "triple dot"
+            LatexNode.Accent.AccentType.DDDDOT -> "quadruple dot"
+            LatexNode.Accent.AccentType.CENTER_NOT -> "not"
+            LatexNode.Accent.AccentType.SLASHED -> "slashed"
+            LatexNode.Accent.AccentType.OVER_RIGHT_DOUBLE -> "double right arrow over"
+            LatexNode.Accent.AccentType.OVER_LEFT_HARPOON -> "left harpoon over"
+            LatexNode.Accent.AccentType.OVER_RIGHT_HARPOON -> "right harpoon over"
+            LatexNode.Accent.AccentType.UNDER_BOTH_ARROWS -> "bidirectional arrow under"
+            LatexNode.Accent.AccentType.OVER_GROUP -> "grouped above"
+            LatexNode.Accent.AccentType.UNDER_GROUP -> "grouped below"
+            LatexNode.Accent.AccentType.OVER_SEGMENT -> "line segment above"
+            LatexNode.Accent.AccentType.UNDER_SEGMENT -> "line segment below"
+            LatexNode.Accent.AccentType.UNDER_TILDE -> "tilde under"
             LatexNode.Accent.AccentType.GRAVE -> "grave"
             LatexNode.Accent.AccentType.ACUTE -> "acute"
             LatexNode.Accent.AccentType.CHECK -> "check"
@@ -204,6 +253,16 @@ class AccessibilityVisitor : BaseLatexVisitor<String>() {
             LatexNode.ExtensibleArrow.Direction.BOTH_DOUBLE -> "double bidirectional arrow"
             LatexNode.ExtensibleArrow.Direction.MAPSTO -> "maps to"
             LatexNode.ExtensibleArrow.Direction.EQUAL -> "long equals"
+            LatexNode.ExtensibleArrow.Direction.RIGHT_HARPOON_UP -> "right harpoon up"
+            LatexNode.ExtensibleArrow.Direction.RIGHT_HARPOON_DOWN -> "right harpoon down"
+            LatexNode.ExtensibleArrow.Direction.LEFT_HARPOON_UP -> "left harpoon up"
+            LatexNode.ExtensibleArrow.Direction.LEFT_HARPOON_DOWN -> "left harpoon down"
+            LatexNode.ExtensibleArrow.Direction.RIGHT_LEFT_HARPOONS -> "right and left harpoons"
+            LatexNode.ExtensibleArrow.Direction.LEFT_RIGHT_HARPOONS -> "left and right harpoons"
+            LatexNode.ExtensibleArrow.Direction.RIGHT_LEFT_ARROWS,
+            LatexNode.ExtensibleArrow.Direction.TO_FROM -> "right and left arrows"
+            LatexNode.ExtensibleArrow.Direction.TWO_HEAD_RIGHT -> "two-headed right arrow"
+            LatexNode.ExtensibleArrow.Direction.TWO_HEAD_LEFT -> "two-headed left arrow"
         }
         return buildString {
             append(dir)
@@ -244,6 +303,9 @@ class AccessibilityVisitor : BaseLatexVisitor<String>() {
     override fun visitFontSize(node: LatexNode.FontSize): String {
         return node.content.joinToString(" ") { visit(it) }.collapseSpaces()
     }
+
+    override fun visitTextAccent(node: LatexNode.TextAccent): String =
+        "${visit(node.content)} with ${node.accent.name.lowercase().replace('_', ' ')}"
 
     override fun visitBigOperator(node: LatexNode.BigOperator): String {
         val op = bigOperatorName(node.operator)
@@ -366,6 +428,7 @@ class AccessibilityVisitor : BaseLatexVisitor<String>() {
         return when (node.modStyle) {
             LatexNode.ModOperator.ModStyle.BMOD -> "mod"
             LatexNode.ModOperator.ModStyle.PMOD -> if (arg != null) "(mod $arg)" else "(mod)"
+            LatexNode.ModOperator.ModStyle.POD -> "(${arg.orEmpty()})"
             LatexNode.ModOperator.ModStyle.MOD -> if (arg != null) "mod $arg" else "mod"
         }
     }
@@ -415,7 +478,8 @@ class AccessibilityVisitor : BaseLatexVisitor<String>() {
     }
 
     override fun visitLayout(node: LatexNode.Layout): String = when (node.layoutType) {
-        LatexNode.Layout.LayoutType.RAISE_BOX ->
+        LatexNode.Layout.LayoutType.RAISE_BOX, LatexNode.Layout.LayoutType.V_CENTER,
+        LatexNode.Layout.LayoutType.POOR_MANS_BOLD ->
             node.content.joinToString(" ") { visit(it) }.collapseSpaces()
         LatexNode.Layout.LayoutType.RULE -> "rule"
     }
@@ -455,8 +519,8 @@ class AccessibilityVisitor : BaseLatexVisitor<String>() {
         return when (operator) {
             "∑", "\\sum", "sum" -> "sum"
             "∏", "\\prod", "prod" -> "product"
-            "∫", "\\int", "int" -> "integral"
-            "∮", "\\oint", "oint" -> "contour integral"
+            "∫", "\\int", "int", "intop", "smallint" -> "integral"
+            "∮", "\\oint", "oint", "ointop" -> "contour integral"
             "∬", "\\iint", "iint" -> "double integral"
             "∭", "\\iiint", "iiint" -> "triple integral"
             "⋃", "\\bigcup", "bigcup" -> "union"

@@ -22,38 +22,34 @@
 
 package com.hrm.latex.parser.component.handler
 
+import com.hrm.latex.parser.ParseDiagnostic
+import com.hrm.latex.parser.component.LatexParserContext
+import com.hrm.latex.parser.component.LatexTokenStream
 import com.hrm.latex.parser.model.LatexNode
+import com.hrm.latex.parser.model.SourceRange
+import com.hrm.latex.parser.tokenizer.LatexToken
 
 /**
  * 表格相关命令：\hline, \cline, \multicolumn
  */
 internal fun CommandRegistry.installTableHandlers() {
     register("hline", "hdashline") { command, _, _ -> LatexNode.HLine(dashed = command == "hdashline") }
-    register("arraycolsep") { _, ctx, stream ->
+    register("arraycolsep", "minCDarrowwidth") { name, ctx, stream ->
         stream.skipWhitespace()
-        if ((stream.peek() as? com.hrm.latex.parser.tokenizer.LatexToken.Text)?.content == "=") stream.advance()
-        ctx.defineLength("arraycolsep", ParseUtils.parseDimension(ctx, stream))
+        val equal = stream.peek() as? LatexToken.Text
+        if (equal != null && !equal.literal && equal.content.startsWith('=')) stream.consumeTextPrefix(equal, 1)
+        setTableLength(name, ctx, stream)
         LatexNode.Text("")
     }
     register("setlength") { _, ctx, stream ->
         val name = stream.readArgumentTokens().text().removePrefix("\\")
-        val value = ParseUtils.parseDimension(ctx, stream)
-        if (name == "arraycolsep") ctx.defineLength(name, value)
-        else ctx.diagnostics.add(com.hrm.latex.parser.ParseDiagnostic(
-            stream.peek(-1)?.range ?: com.hrm.latex.parser.model.SourceRange.EMPTY,
-            "Unsupported length register: $name", com.hrm.latex.parser.ParseDiagnostic.Severity.ERROR,
-            com.hrm.latex.parser.ParseDiagnostic.Category.INVALID_ARGUMENT
-        ))
+        setTableLength(name, ctx, stream)
         LatexNode.Text("")
     }
 
     register("cline") { _, ctx, _ ->
         val arg = ctx.parseArgument() ?: return@register LatexNode.Text("\\cline")
-        val rangeStr = when (arg) {
-            is LatexNode.Text -> arg.content
-            is LatexNode.Group -> ParseUtils.extractText(arg.children)
-            else -> ""
-        }
+        val rangeStr = ParseUtils.extractArgumentText(arg) ?: ""
         val parts = rangeStr.split("-")
         val startCol = parts.getOrNull(0)?.trim()?.toIntOrNull() ?: 1
         val endCol = parts.getOrNull(1)?.trim()?.toIntOrNull() ?: startCol
@@ -63,20 +59,12 @@ internal fun CommandRegistry.installTableHandlers() {
     register("multicolumn") { _, ctx, _ ->
         // 第一个参数：列数
         val numArg = ctx.parseArgument() ?: return@register LatexNode.Text("\\multicolumn")
-        val numStr = when (numArg) {
-            is LatexNode.Text -> numArg.content
-            is LatexNode.Group -> ParseUtils.extractText(numArg.children)
-            else -> "1"
-        }
+        val numStr = ParseUtils.extractArgumentText(numArg) ?: "1"
         val columnCount = numStr.trim().toIntOrNull() ?: 1
 
         // 第二个参数：对齐方式
         val alignArg = ctx.parseArgument() ?: return@register LatexNode.Text("\\multicolumn")
-        val alignment = when (alignArg) {
-            is LatexNode.Text -> alignArg.content
-            is LatexNode.Group -> ParseUtils.extractText(alignArg.children)
-            else -> "c"
-        }
+        val alignment = ParseUtils.extractArgumentText(alignArg) ?: "c"
 
         // 第三个参数：内容
         val contentArg = ctx.parseArgument() ?: return@register LatexNode.Text("\\multicolumn")
@@ -87,4 +75,22 @@ internal fun CommandRegistry.installTableHandlers() {
 
         LatexNode.Multicolumn(columnCount, alignment, content)
     }
+}
+
+private fun setTableLength(name: String, context: LatexParserContext, stream: LatexTokenStream) {
+    val start = stream.currentSourceOffset()
+    val value = if (name == "minCDarrowwidth") ParseUtils.parseDimension(context, stream, emptyDefault = "")
+        else ParseUtils.parseDimension(context, stream)
+    val message = when {
+        name == "arraycolsep" || name == "minCDarrowwidth" && ParseUtils.isDimension(value) -> {
+            context.defineLength(name, value)
+            return
+        }
+        name == "minCDarrowwidth" -> "Expected a dimension for \\minCDarrowwidth"
+        else -> "Unsupported length register: $name"
+    }
+    context.diagnostics.add(ParseDiagnostic(
+        SourceRange(start, maxOf(start, stream.previousEndOffset())), message,
+        ParseDiagnostic.Severity.ERROR, ParseDiagnostic.Category.INVALID_ARGUMENT,
+    ))
 }

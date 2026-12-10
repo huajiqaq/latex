@@ -39,6 +39,7 @@ import com.hrm.latex.renderer.model.grow
 import com.hrm.latex.renderer.model.textStyle
 import com.hrm.latex.renderer.model.toLimitStyle
 import com.hrm.latex.renderer.font.KaTeXFontMetrics
+import com.hrm.latex.renderer.font.MathDisplayOperatorProvider
 import com.hrm.latex.renderer.font.MathFontRole
 import com.hrm.latex.renderer.utils.FontResolver
 import com.hrm.latex.renderer.utils.InkBoundsEstimator
@@ -76,8 +77,9 @@ internal class BigOperatorMeasurer : NodeMeasurer {
     ): NodeLayout {
         node as LatexNode.BigOperator
         val symbol = mapBigOp(node.operator)
+        val isSmallIntegral = node.operator == "smallint"
         val isIntegral = node.operator.contains("int")
-        val isNamedOperator = symbol == node.operator && symbol.all { it.isLetter() }
+        val isNamedOperator = symbol == node.operator && symbol.all { it.isLetter() || it.isWhitespace() }
 
         val renderSymbol = symbol
 
@@ -86,137 +88,168 @@ internal class BigOperatorMeasurer : NodeMeasurer {
         val lowerLimitStyle = context.toLimitStyle(isLowerLimit = true)
 
         val provider = context.mathFontProvider
-        val useKaTeXSizeFont = !isNamedOperator
+        val useKaTeXSizeFont = !isNamedOperator && !isSmallIntegral && provider?.usesKaTeXSizeFonts != false
         val opStyle = buildOperatorStyle(
             context, isNamedOperator, useKaTeXSizeFont
         )
 
-        // ── 积分混合拉伸策略 ──
-        // 目标：将总高度拉伸分解为 fontSize 均匀放大 + 剩余垂直 Canvas scale
-        // fontSize 放大保持自然宽高比和笔画粗细，Canvas scale 仅处理剩余部分
-        // 这样非均匀分量很小，避免水平压缩感；同时笔画不会过粗
-
-        // 1. 先用基础字号测量，得到基础墨水高度
-        val baseOpResult = measurer.measure(AnnotatedString(renderSymbol), opStyle.textStyle())
-        val baseFontCategory = when {
-            isNamedOperator -> InkFontCategory.TEXT
-            else -> InkFontCategory.EXTENSION
-        }
-        val baseFontBytes = when {
-            isNamedOperator -> context.fontFamilies?.mainBytes
-                ?: provider?.fontBytes(MathFontRole.ROMAN)
-            useKaTeXSizeFont && context.mathStyle == MathStyle.DISPLAY ->
-                context.fontFamilies?.size2Bytes
-            useKaTeXSizeFont -> context.fontFamilies?.size1Bytes
-            else -> provider?.fontBytes(MathFontRole.LARGE_OPERATOR)
-                ?: context.fontFamilies?.mainBytes
-        }
-        val baseFontSizePx = with(density) { opStyle.fontSize.toPx() }
-        val baseFontWeightVal = opStyle.fontWeight?.weight ?: 400
-
-        val baseInkBounds = if (baseFontBytes != null) {
-            InkBoundsEstimator.measurePrecise(
-                text = renderSymbol,
-                fontSizePx = baseFontSizePx,
-                fontBytes = baseFontBytes,
-                baseline = baseOpResult.firstBaseline,
-                fontWeightValue = baseFontWeightVal
-            ) ?: InkBoundsEstimator.estimate(baseOpResult, baseFontCategory)
-        } else {
-            InkBoundsEstimator.estimate(baseOpResult, baseFontCategory)
-        }
-
-        // 2. 计算总需要的垂直拉伸倍数（相对于基础墨水高度）
-        var totalVerticalScale = 1.0f
-        if (isIntegral && context.mathStyle == MathStyle.DISPLAY && !useKaTeXSizeFont) {
-            if (context.layoutHints.bigOpHeightHint != null) {
-                val targetHeight =
-                    context.layoutHints.bigOpHeightHint * MathConstants.INTEGRAL_HEIGHT_HINT_OVERSHOOT
-                val currentInkHeight = baseInkBounds.inkHeight
-                if (currentInkHeight > 0f && targetHeight > currentInkHeight) {
-                    totalVerticalScale = targetHeight / currentInkHeight
+        val fontSizePx = with(density) { context.fontSize.toPx() }
+        val prepared = if (!isNamedOperator && !isSmallIntegral && context.mathStyle == MathStyle.DISPLAY &&
+            provider != null && !provider.usesKaTeXSizeFonts
+        ) {
+            val minimum = maxOf(
+                provider.displayOperatorMinHeight(fontSizePx),
+                if (isIntegral) (context.layoutHints.bigOpHeightHint ?: 0f) * MathConstants.INTEGRAL_HEIGHT_HINT_OVERSHOOT else 0f
+            )
+            renderSymbol.singleOrNull()?.let { symbol ->
+                // 积分仍要求达到高度提示，失败时沿用后面的连续拉伸。
+                if (!isIntegral && provider is MathDisplayOperatorProvider) {
+                    provider.prepareDisplayOperator(symbol.code, fontSizePx, minimum)
+                } else {
+                    provider.stretchVertical(symbol.code, fontSizePx, minimum)
                 }
             }
-            totalVerticalScale =
-                totalVerticalScale.coerceAtLeast(MathConstants.INTEGRAL_MIN_VERTICAL_SCALE)
-        }
-
-        // 3. 混合分解：fontSize 均匀放大 + 剩余垂直 scale
-        //    fontScaleUp = totalVerticalScale ^ ratio  （均匀放大部分）
-        //    remainingVerticalScale = totalVerticalScale / fontScaleUp （剩余垂直拉伸）
-        //    ratio=0.5 时，两者均为 sqrt(totalVerticalScale)
-        val fontScaleUp: Float
-        val verticalScale: Float
-        if (totalVerticalScale > 1.0f && isIntegral) {
-            val ratio = MathConstants.INTEGRAL_FONT_SCALE_RATIO
-            fontScaleUp = totalVerticalScale.toDouble().pow(ratio.toDouble()).toFloat()
-            verticalScale = totalVerticalScale / fontScaleUp
+        } else null
+        val opLayout = if (prepared != null) {
+            NodeLayout(
+                prepared.widthPx + prepared.italicCorrectionPx,
+                prepared.heightPx,
+                prepared.baselineFromTopPx,
+                prepared.italicCorrectionPx
+            ) { x, y -> prepared.draw(this, context.color, x, y) }
         } else {
-            fontScaleUp = 1.0f
-            verticalScale = 1.0f
-        }
+            // ── 积分混合拉伸策略 ──
+            // 目标：将总高度拉伸分解为 fontSize 均匀放大 + 剩余垂直 Canvas scale
+            // fontSize 放大保持自然宽高比和笔画粗细，Canvas scale 仅处理剩余部分
+            // 这样非均匀分量很小，避免水平压缩感；同时笔画不会过粗
 
-        // 4. 用放大后的 fontSize 重新测量
-        val finalOpStyle = if (fontScaleUp > 1.0f) {
-            val weight = FontResolver.compensatedFontWeight(
-                MathConstants.BIG_OP_SYMBOL_BASE_WEIGHT,
-                fontScaleUp
-            )
-            opStyle.grow(fontScaleUp).copy(fontWeight = weight)
-        } else {
-            opStyle
-        }
-        val opResult = measurer.measure(AnnotatedString(renderSymbol), finalOpStyle.textStyle())
+            // 1. 先用基础字号测量，得到基础墨水高度
+            val baseOpResult = measurer.measure(AnnotatedString(renderSymbol), opStyle.textStyle())
+            val baseFontCategory = when {
+                isNamedOperator -> InkFontCategory.TEXT
+                else -> InkFontCategory.EXTENSION
+            }
+            val baseFontBytes = when {
+                isNamedOperator -> provider?.fontBytes(MathFontRole.ROMAN)
+                    ?: context.fontFamilies?.mainBytes
+                isSmallIntegral -> provider?.fontBytes(MathFontRole.LARGE_OPERATOR)
+                    ?: context.fontFamilies?.mainBytes
+                useKaTeXSizeFont && context.mathStyle == MathStyle.DISPLAY ->
+                    context.fontFamilies?.size2Bytes
+                useKaTeXSizeFont -> context.fontFamilies?.size1Bytes
+                else -> provider?.fontBytes(MathFontRole.LARGE_OPERATOR)
+                    ?: context.fontFamilies?.mainBytes
+            }
+            val baseFontSizePx = with(density) { opStyle.fontSize.toPx() }
+            val baseFontWeightVal = opStyle.fontWeight?.weight ?: 400
 
-        // 5. 重新测量放大后的墨水边界
-        val finalFontSizePx = with(density) { finalOpStyle.fontSize.toPx() }
-        val finalFontWeightVal = finalOpStyle.fontWeight?.weight ?: 400
-
-        val finalInkBounds = if (baseFontBytes != null) {
-            InkBoundsEstimator.measurePrecise(
-                text = renderSymbol,
-                fontSizePx = finalFontSizePx,
-                fontBytes = baseFontBytes,
-                baseline = opResult.firstBaseline,
-                fontWeightValue = finalFontWeightVal
-            ) ?: InkBoundsEstimator.estimate(opResult, baseFontCategory)
-        } else {
-            InkBoundsEstimator.estimate(opResult, baseFontCategory)
-        }
-
-        val opWidth = opResult.size.width.toFloat()
-
-        // 应用剩余垂直拉伸到墨水尺寸
-        // verticalScale 现在仅是 sqrt(totalScale) 级别，非均匀分量很小
-        val opInkHeight = finalInkBounds.inkHeight * verticalScale
-        val opInkTopOffset = finalInkBounds.inkTopOffset
-        val opInkBaseline = finalInkBounds.inkBaseline * verticalScale
-
-        // KaTeX Size1/Size2 integral glyphs have a substantial right italic
-        // correction. It is part of the base advance for superscripts; subscripts
-        // cancel it again according to TeX Rule 18.
-        val opItalicCorrection = if (useKaTeXSizeFont && isIntegral) {
-            finalFontSizePx * KaTeXFontMetrics.integralItalicCorrection(
-                context.mathStyle == MathStyle.DISPLAY
-            )
-        } else 0f
-        val opLayout = NodeLayout(
-            opWidth + opItalicCorrection,
-            opInkHeight,
-            opInkBaseline,
-            opItalicCorrection
-        ) { x, y ->
-            if (verticalScale > 1.0f) {
-                // 剩余垂直拉伸：非均匀分量很小（~sqrt 级别），水平压缩感轻微
-                val scaledInkCenter = y + opInkHeight / 2f
-                withTransform({
-                    scale(1.0f, verticalScale, pivot = Offset(x + opWidth / 2f, scaledInkCenter))
-                }) {
-                    val textY = scaledInkCenter - finalInkBounds.inkHeight / 2f - opInkTopOffset
-                    drawText(opResult, topLeft = Offset(x, textY))
-                }
+            val baseInkBounds = if (baseFontBytes != null) {
+                // Native bounds may be unavailable because Compose selected a fallback face.
+                InkBoundsEstimator.measurePrecise(
+                    text = renderSymbol,
+                    fontSizePx = baseFontSizePx,
+                    fontBytes = baseFontBytes,
+                    baseline = baseOpResult.firstBaseline,
+                    fontWeightValue = baseFontWeightVal
+                ) ?: InkBoundsEstimator.estimate(baseOpResult, InkFontCategory.TEXT)
             } else {
-                drawText(opResult, topLeft = Offset(x, y - opInkTopOffset))
+                InkBoundsEstimator.estimate(baseOpResult, baseFontCategory)
+            }
+
+            // 2. 计算总需要的垂直拉伸倍数（相对于基础墨水高度）
+            var totalVerticalScale = 1.0f
+            if (isIntegral && !isSmallIntegral && context.mathStyle == MathStyle.DISPLAY && !useKaTeXSizeFont) {
+                if (context.layoutHints.bigOpHeightHint != null) {
+                    val targetHeight =
+                        context.layoutHints.bigOpHeightHint * MathConstants.INTEGRAL_HEIGHT_HINT_OVERSHOOT
+                    val currentInkHeight = baseInkBounds.inkHeight
+                    if (currentInkHeight > 0f && targetHeight > currentInkHeight) {
+                        totalVerticalScale = targetHeight / currentInkHeight
+                    }
+                }
+                totalVerticalScale =
+                    totalVerticalScale.coerceAtLeast(MathConstants.INTEGRAL_MIN_VERTICAL_SCALE)
+            }
+
+            // 3. 混合分解：fontSize 均匀放大 + 剩余垂直 scale
+            //    fontScaleUp = totalVerticalScale ^ ratio  （均匀放大部分）
+            //    remainingVerticalScale = totalVerticalScale / fontScaleUp （剩余垂直拉伸）
+            //    ratio=0.5 时，两者均为 sqrt(totalVerticalScale)
+            val fontScaleUp: Float
+            val verticalScale: Float
+            if (totalVerticalScale > 1.0f && isIntegral) {
+                val ratio = MathConstants.INTEGRAL_FONT_SCALE_RATIO
+                fontScaleUp = totalVerticalScale.toDouble().pow(ratio.toDouble()).toFloat()
+                verticalScale = totalVerticalScale / fontScaleUp
+            } else {
+                fontScaleUp = 1.0f
+                verticalScale = 1.0f
+            }
+
+            // 4. 用放大后的 fontSize 重新测量
+            val finalOpStyle = if (fontScaleUp > 1.0f) {
+                val weight = FontResolver.compensatedFontWeight(
+                    MathConstants.BIG_OP_SYMBOL_BASE_WEIGHT,
+                    fontScaleUp
+                )
+                opStyle.grow(fontScaleUp).copy(fontWeight = weight)
+            } else {
+                opStyle
+            }
+            val opResult = measurer.measure(AnnotatedString(renderSymbol), finalOpStyle.textStyle())
+
+            // 5. 重新测量放大后的墨水边界
+            val finalFontSizePx = with(density) { finalOpStyle.fontSize.toPx() }
+            val finalFontWeightVal = finalOpStyle.fontWeight?.weight ?: 400
+
+            val finalInkBounds = if (baseFontBytes != null) {
+                InkBoundsEstimator.measurePrecise(
+                    text = renderSymbol,
+                    fontSizePx = finalFontSizePx,
+                    fontBytes = baseFontBytes,
+                    baseline = opResult.firstBaseline,
+                    fontWeightValue = finalFontWeightVal
+                ) ?: InkBoundsEstimator.estimate(opResult, InkFontCategory.TEXT)
+            } else {
+                InkBoundsEstimator.estimate(opResult, baseFontCategory)
+            }
+
+            val opWidth = opResult.size.width.toFloat()
+
+            // 应用剩余垂直拉伸到墨水尺寸
+            // verticalScale 现在仅是 sqrt(totalScale) 级别，非均匀分量很小
+            val opInkHeight = finalInkBounds.inkHeight * verticalScale
+            val opInkTopOffset = finalInkBounds.inkTopOffset
+            val opInkBaseline = finalInkBounds.inkBaseline * verticalScale
+
+            // KaTeX Size1/Size2 integral glyphs have a substantial right italic
+            // correction. It is part of the base advance for superscripts; subscripts
+            // cancel it again according to TeX Rule 18.
+            val opItalicCorrection = when {
+                isSmallIntegral && provider?.usesKaTeXSizeFonts != false -> finalFontSizePx * KaTeXFontMetrics.SMALL_INTEGRAL_ITALIC_CORRECTION
+                useKaTeXSizeFont && isIntegral -> finalFontSizePx * KaTeXFontMetrics.integralItalicCorrection(
+                    context.mathStyle == MathStyle.DISPLAY
+                )
+                else -> provider?.takeUnless { it.usesKaTeXSizeFonts }?.italicCorrection(renderSymbol, finalFontSizePx) ?: 0f
+            }
+            NodeLayout(
+                opWidth + opItalicCorrection,
+                opInkHeight,
+                opInkBaseline,
+                opItalicCorrection
+            ) { x, y ->
+                if (verticalScale > 1.0f) {
+                    // 剩余垂直拉伸：非均匀分量很小（~sqrt 级别），水平压缩感轻微
+                    val scaledInkCenter = y + opInkHeight / 2f
+                    withTransform({
+                        scale(1.0f, verticalScale, pivot = Offset(x + opWidth / 2f, scaledInkCenter))
+                    }) {
+                        val textY = scaledInkCenter - finalInkBounds.inkHeight / 2f - opInkTopOffset
+                        drawText(opResult, topLeft = Offset(x, textY))
+                    }
+                } else {
+                    drawText(opResult, topLeft = Offset(x, y - opInkTopOffset))
+                }
             }
         }
 
@@ -320,10 +353,10 @@ internal class BigOperatorMeasurer : NodeMeasurer {
         val baseDepth = opGlyphDrawY + glyphVisualPart
 
         var superShift = if (superLayout != null) {
-            baseHeight - (provider?.superscriptDrop(scriptFontSizePx) ?: 0f)
+            baseHeight - (provider?.superscriptDrop(fontSizePx, scriptFontSizePx) ?: 0f)
         } else 0f
         var subShift = if (subLayout != null) {
-            baseDepth + (provider?.subscriptDrop(scriptFontSizePx) ?: 0f)
+            baseDepth + (provider?.subscriptDrop(fontSizePx, scriptFontSizePx) ?: 0f)
         } else 0f
 
         if (superLayout != null) {
@@ -475,17 +508,22 @@ internal class BigOperatorMeasurer : NodeMeasurer {
 
         // 基础宽度：基于 op/super/sub 报告的 width
         val baseMaxWidth = max(opLayout.width, max(superLayout?.width ?: 0f, subLayout?.width ?: 0f))
+        // TeX Rule 13: centered limits follow the operator's slant, by half its italic correction.
+        val superX = (baseMaxWidth - (superLayout?.width ?: 0f)) / 2f + opLayout.italicCorrection / 2f
+        val subX = (baseMaxWidth - (subLayout?.width ?: 0f)) / 2f - opLayout.italicCorrection / 2f
 
         // 处理 MathLap（\mathclap 等）溢出：
         // MathLap 报告 width=0，但内容基于运算符中心绘制（CLAP 居中/LLAP 向左/RLAP 向右），
         // 可能向左右两侧溢出。需要计算溢出范围并扩展总宽度。
         val opCenter = baseMaxWidth / 2f
-        val (subLeft, subRight) = lapBounds(subOverflow, opCenter)
-        val (superLeft, superRight) = lapBounds(superOverflow, opCenter)
+        val (subLeft, subRight) = lapBounds(subOverflow, opCenter - opLayout.italicCorrection / 2f)
+        val (superLeft, superRight) = lapBounds(superOverflow, opCenter + opLayout.italicCorrection / 2f)
 
         // 合并所有溢出的左右边界
-        val overflowLeft = min(0f, min(subLeft, superLeft))
-        val overflowRight = max(baseMaxWidth, max(subRight, superRight))
+        val overflowLeft = minOf(0f, subLeft, superLeft,
+            if (subLayout != null) subX else 0f, if (superLayout != null) superX else 0f)
+        val overflowRight = maxOf(baseMaxWidth, subRight, superRight,
+            subLayout?.let { subX + it.width } ?: 0f, superLayout?.let { superX + it.width } ?: 0f)
 
         // 需要的左移量，确保所有内容在正坐标区域
         val leftShift = if (overflowLeft < 0f) -overflowLeft else 0f
@@ -510,8 +548,8 @@ internal class BigOperatorMeasurer : NodeMeasurer {
         return NodeLayout(maxWidth, totalHeight, baseline) { x, y ->
             // leftShift 确保溢出内容不在负坐标区域
             opLayout.draw(this, x + leftShift + (baseMaxWidth - opLayout.width) / 2, y + opDrawY)
-            superLayout?.draw(this, x + leftShift + (baseMaxWidth - superLayout.width) / 2, y + superDrawY)
-            subLayout?.draw(this, x + leftShift + (baseMaxWidth - subLayout.width) / 2, y + subDrawY)
+            superLayout?.draw(this, x + leftShift + superX, y + superDrawY)
+            subLayout?.draw(this, x + leftShift + subX, y + subDrawY)
         }
     }
 }

@@ -23,7 +23,6 @@
 package com.hrm.latex.parser.component.handler
 
 import com.hrm.latex.parser.model.LatexNode
-import com.hrm.latex.parser.tokenizer.LatexToken
 
 /**
  * 可扩展箭头 & 堆叠命令：\xrightarrow, \overset, \underset, \stackrel
@@ -34,6 +33,8 @@ internal fun CommandRegistry.installArrowAndStackHandlers() {
         "xrightarrow" to LatexNode.ExtensibleArrow.Direction.RIGHT,
         "xleftarrow" to LatexNode.ExtensibleArrow.Direction.LEFT,
         "xleftrightarrow" to LatexNode.ExtensibleArrow.Direction.BOTH,
+        "xrightleftarrows" to LatexNode.ExtensibleArrow.Direction.RIGHT_LEFT_ARROWS,
+        "xtofrom" to LatexNode.ExtensibleArrow.Direction.TO_FROM,
         "xhookrightarrow" to LatexNode.ExtensibleArrow.Direction.HOOK_RIGHT,
         "xhookleftarrow" to LatexNode.ExtensibleArrow.Direction.HOOK_LEFT,
         "xRightarrow" to LatexNode.ExtensibleArrow.Direction.RIGHT_DOUBLE,
@@ -41,19 +42,21 @@ internal fun CommandRegistry.installArrowAndStackHandlers() {
         "xLeftrightarrow" to LatexNode.ExtensibleArrow.Direction.BOTH_DOUBLE,
         "xmapsto" to LatexNode.ExtensibleArrow.Direction.MAPSTO,
         "xlongequal" to LatexNode.ExtensibleArrow.Direction.EQUAL,
+        "xrightharpoonup" to LatexNode.ExtensibleArrow.Direction.RIGHT_HARPOON_UP,
+        "xrightharpoondown" to LatexNode.ExtensibleArrow.Direction.RIGHT_HARPOON_DOWN,
+        "xleftharpoonup" to LatexNode.ExtensibleArrow.Direction.LEFT_HARPOON_UP,
+        "xleftharpoondown" to LatexNode.ExtensibleArrow.Direction.LEFT_HARPOON_DOWN,
+        "xrightleftharpoons" to LatexNode.ExtensibleArrow.Direction.RIGHT_LEFT_HARPOONS,
+        "xleftrightharpoons" to LatexNode.ExtensibleArrow.Direction.LEFT_RIGHT_HARPOONS,
+        "xtwoheadrightarrow" to LatexNode.ExtensibleArrow.Direction.TWO_HEAD_RIGHT,
+        "xtwoheadleftarrow" to LatexNode.ExtensibleArrow.Direction.TWO_HEAD_LEFT,
     )
 
     for ((cmd, direction) in arrowMapping) {
         register(cmd) { _, ctx, stream ->
             // 可选参数（下方文字）
-            val below = if (stream.peek() is LatexToken.LeftBracket) {
-                stream.advance() // 消费 [
-                val nodes = ParseUtils.parseUntil(ctx, stream) { it is LatexToken.RightBracket }
-                stream.advance() // 消费 ]
-                if (nodes.isEmpty()) null else LatexNode.Group(nodes)
-            } else {
-                null
-            }
+            val below = ParseUtils.parseBracketedArgument(ctx, stream)
+                ?.takeIf { it.isNotEmpty() }?.let(LatexNode::Group)
 
             // 必选参数（上方文字）
             val above = ctx.parseArgument() ?: LatexNode.Text("")
@@ -63,10 +66,11 @@ internal fun CommandRegistry.installArrowAndStackHandlers() {
     }
 
     // 堆叠：\overset, \stackrel
-    register("overset", "stackrel") { _, ctx, _ ->
+    register("overset", "stackrel") { command, ctx, _ ->
         val firstArg = ctx.parseArgument() ?: LatexNode.Text("")
         val base = ctx.parseArgument() ?: LatexNode.Text("")
-        LatexNode.Stack(base = base, above = firstArg, below = null)
+        val stack = LatexNode.Stack(base = base, above = firstArg, below = null)
+        if (command == "stackrel") LatexNode.MathClass(listOf(stack), LatexNode.MathClass.AtomClass.REL) else stack
     }
 
     // 堆叠：\underset

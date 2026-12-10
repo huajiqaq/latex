@@ -31,11 +31,130 @@ class MathMLVisitorTest {
     private val parser = LatexParser()
 
     @Test
+    fun supplementaryCharactersAndIncompleteUtf16ProduceWellFormedMathMl() {
+        // 运行时构造单个 UTF-16 单元，避免 JS 编译阶段改写字符串字面量。
+        val source = buildString {
+            append("😀")
+            append(0xD800.toChar())
+            append(0.toChar())
+            append("\\text{🙂")
+            append(0xDC00.toChar())
+            append('}')
+        }
+        val mathMl = MathMLVisitor.convert(parser.parse(source))
+        assertTrue("<mo>😀</mo><mo>�</mo><mo>�</mo>" in mathMl, mathMl)
+        assertTrue("🙂�" in mathMl, mathMl)
+    }
+
+    @Test
+    fun htmlAttributesAndImagesSurviveMathMlWithoutUntrustedAttributes() {
+        val source = """\htmlId{element}{\htmlClass{label}{\htmlData{entry=a&b}{\htmlStyle{color: red;}{x}}}}""" +
+            """\includegraphics[width=1em,height=.8em,totalheight=1em,alt={a, b}]{https://example.test/a%20b.png?x=1&y=2}"""
+        val result = parser.parseWithDiagnostics(source)
+        assertTrue(result.errors.isEmpty(), result.errors.toString())
+        val html = MathMLVisitor.convert(result.document)
+        assertTrue(html.contains("id=\"element\"") && html.contains("class=\"label\""))
+        assertTrue(html.contains("data-entry=\"a&amp;b\"") && html.contains("style=\"color: red;\""))
+        assertTrue(html.contains("src=\"https://example.test/a%20b.png?x=1&amp;y=2\""))
+        assertTrue(html.contains("alt=\"a, b\" height=\"1em\" width=\"1em\""))
+        assertTrue(parser.parseWithDiagnostics("""\includegraphics{javascript:invalid}""").errors.isNotEmpty())
+        assertTrue(parser.parseWithDiagnostics("""\htmlStyle{color: red; background: url(remote);}{x}""").errors.isNotEmpty())
+    }
+
+    @Test
+    fun sourceWhitespaceDoesNotCreateMathMlGlue() {
+        assertTrue(MathMLVisitor.convert(parser.parse(" a - b ")).contains("<mo>−</mo>"))
+        kotlin.test.assertEquals(
+            MathMLVisitor.convert(parser.parse("a-b")), MathMLVisitor.convert(parser.parse(" a \n -\t b "))
+        )
+        assertTrue(MathMLVisitor.convert(parser.parse("a\\,b")).contains("thinmathspace"))
+        assertTrue(MathMLVisitor.convert(parser.parse("\\text{a b}")).contains("<mtext>a b</mtext>"))
+    }
+
+    @Test
+    fun asciiMinusIsAnOperatorAndTextHyphensArePreserved() {
+        val result = MathMLVisitor.convert(parser.parse("""a-b + A^- + \text{well-known}"""))
+        assertTrue(result.contains("<mo>−</mo>"), result)
+        assertTrue(result.contains("<msup><mi>A</mi><mo>−</mo></msup>"), result)
+        assertTrue(result.contains("<mtext>well-known</mtext>"), result)
+        assertTrue(!result.contains("<mo>-</mo>"), result)
+    }
+
+    @Test
+    fun wideTildeExportsAnExplicitStretchyAccentWithoutChangingTilde() {
+        val wide = MathMLVisitor.convert(parser.parse("""\widetilde{AB}"""))
+        assertTrue(wide.contains("<mover accent=\"true\">"), wide)
+        assertTrue(wide.contains("<mo stretchy=\"true\">~</mo>"), wide)
+        val shifted = MathMLVisitor.convert(parser.parse("""\skew{-4}\widetilde{AB}"""))
+        assertTrue(shifted.contains("lspace=\"${-2f / 18f}em\""), shifted)
+        assertTrue(shifted.contains("<mo stretchy=\"true\">~</mo>"), shifted)
+        val normal = MathMLVisitor.convert(parser.parse("""\tilde{x}"""))
+        assertTrue(normal.contains("<mo>~</mo>"), normal)
+        assertTrue(!normal.contains("stretchy=") && !normal.contains("accent="), normal)
+    }
+
+    @Test
     fun testMathMLWrapper() {
         val doc = parser.parse("x")
         val result = MathMLVisitor.convert(doc)
         assertTrue(result.startsWith("<math xmlns=\"http://www.w3.org/1998/Math/MathML\""))
         assertTrue(result.endsWith("</math>"))
+    }
+
+    @Test
+    fun smallCapsKeepsSourceCaseAndLeavesInlineMathUnstyled() {
+        val result = MathMLVisitor.convert(parser.parse("""\textsc{Abc\text{Def} ${'$'}x${'$'}}y"""))
+        assertTrue(result.contains("""<mtext style="font-variant-caps: small-caps">Abc</mtext>"""))
+        assertTrue(result.contains("""<mtext style="font-variant-caps: small-caps">Def</mtext>"""))
+        assertTrue(result.contains("<mi>x</mi>"))
+        assertTrue(result.contains("<mi>y</mi>"))
+    }
+
+    @Test
+    fun textFontStylesStackAndPreserveCaseThroughLocalResets() {
+        val result = MathMLVisitor.convert(
+            parser.parse("""{\sffamily\bfseries\scshape Abc \textulc{Def} Ghi \textnormal{Jkl}}""")
+        )
+        assertTrue(result.contains("""<mstyle style="font-family: sans-serif"><mstyle style="font-weight: bold">"""))
+        assertTrue(result.contains("""<mtext style="font-variant-caps: small-caps">Abc</mtext>"""))
+        assertTrue(result.contains("<mtext>Def</mtext>"))
+        assertTrue(result.contains("""<mtext style="font-variant-caps: small-caps">Ghi</mtext>"""))
+        assertTrue(result.contains("style=\"font-family: serif; font-weight: normal; font-style: normal\""))
+        assertTrue(result.contains("<mtext>Jkl</mtext>"))
+    }
+
+    @Test
+    fun uprightCommandsRemoveSmallCapsOnceTheShapeIsUpright() {
+        val mathml = MathMLVisitor.convert(parser.parse(
+            """\textsc{Abc \textup{Def} Ghi}{\itshape\scshape\upshape Jkl\upshape Mno}"""
+        ))
+        for (text in listOf("Abc", "Ghi", "Jkl")) {
+            assertTrue(mathml.contains("""<mtext style="font-variant-caps: small-caps">$text</mtext>"""), mathml)
+        }
+        for (text in listOf("Def", "Mno")) {
+            assertTrue(mathml.contains("<mtext>$text</mtext>"), mathml)
+        }
+    }
+
+    @Test
+    fun nestedEmphasisKeepsTheFontFamilyAndTogglesSlope() {
+        val mathml = MathMLVisitor.convert(parser.parse(
+            """\textsf{\emph{Abc \emph{Def} Ghi}}"""
+        ))
+        assertTrue(mathml.contains("""<mstyle style="font-family: sans-serif"><mrow><mstyle style="font-style: italic">"""), mathml)
+        assertTrue(mathml.contains("""<mstyle style="font-style: normal"><mrow><mtext>Def</mtext>"""), mathml)
+        assertTrue(mathml.contains("<mtext>Ghi</mtext>"), mathml)
+    }
+
+    @Test
+    fun legacyFontSwitchesResetTextFontsAndKeepMathAlphabets() {
+        val mathml = MathMLVisitor.convert(parser.parse(
+            """\textsc{Abc {\bf Def} Ghi ${'$'}{\bf x}${'$'}}"""
+        ))
+        assertTrue(mathml.contains("""<mtext style="font-variant-caps: small-caps">Abc</mtext>"""), mathml)
+        assertTrue(mathml.contains("""<mstyle style="font-weight: bold"><mtext>Def</mtext>"""), mathml)
+        assertTrue(mathml.contains("""<mtext style="font-variant-caps: small-caps">Ghi</mtext>"""), mathml)
+        assertTrue(mathml.contains("""<mstyle mathvariant="bold"><mi>x</mi>"""), mathml)
     }
 
     @Test
