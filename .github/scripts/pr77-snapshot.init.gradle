@@ -3,7 +3,7 @@ import org.gradle.plugins.signing.Sign
 import org.gradle.plugins.signing.SigningExtension
 
 // Fork-only test repository. Never applied by the upstream release workflow.
-def expectedVersion = '0.0.0-pr77-ca1f3c5-SNAPSHOT'
+def expectedVersion = '0.0.0-pr77-881bdf2-SNAPSHOT'
 def modules = [':latex-base', ':latex-parser', ':latex-renderer', ':latex-fonts-katex', ':latex-fonts-opentype']
 gradle.beforeProject { p ->
     if (p.path in modules) {
