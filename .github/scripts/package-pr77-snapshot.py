@@ -7,8 +7,8 @@ import json
 from pathlib import Path
 import zipfile
 
-VERSION = "0.0.0-pr77-ca1f3c5-SNAPSHOT"
-SOURCE = "ca1f3c5c26d6298ade17bb7b74079aefed4da011"
+VERSION = "0.0.0-pr77-bf1dbfd-SNAPSHOT"
+SOURCE = "bf1dbfd9fe28bcb29b44a00713da43cf457fc75c"
 MODULES = ("latex-base", "latex-parser", "latex-renderer", "latex-fonts-katex", "latex-fonts-opentype")
 
 
@@ -63,7 +63,7 @@ def package(repository, output):
                 if any(token in name for name in archive.namelist() for token in forbidden):
                     raise ValueError(f"Test/build-only resources leaked into {artifact}")
     output.mkdir(parents=True, exist_ok=True)
-    archive_path = output / "latex-pr77-ca1f3c5-maven.zip"
+    archive_path = output / "latex-pr77-bf1dbfd-maven.zip"
     if archive_path.exists():
         raise ValueError("Refusing to overwrite snapshot archive")
     with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive:
