@@ -2,13 +2,13 @@ name: PR 77 pinned test snapshot
 
 on:
   push:
-    branches: [validation/pr77-snapshot-ca1f3c5]
+    branches: [validation/pr77-snapshot-3caf331]
 
 permissions:
   contents: write
 
 concurrency:
-  group: pr77-ca1f3c5-snapshot
+  group: pr77-3caf331-snapshot
   cancel-in-progress: false
 
 jobs:
@@ -17,8 +17,8 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 45
     env:
-      SOURCE_SHA: ca1f3c5c26d6298ade17bb7b74079aefed4da011
-      SNAPSHOT_VERSION: 0.0.0-pr77-ca1f3c5-SNAPSHOT
+      SOURCE_SHA: 3caf331878384929ae1ed1d0a8fef4ca73d5045e
+      SNAPSHOT_VERSION: 0.0.0-pr77-3caf331-SNAPSHOT
     steps:
       - name: Check out fork-only publishing tools
         uses: actions/checkout@v6
@@ -29,7 +29,7 @@ jobs:
       - name: Check out the exact unmodified PR source
         uses: actions/checkout@v6
         with:
-          ref: ca1f3c5c26d6298ade17bb7b74079aefed4da011
+          ref: 3caf331878384929ae1ed1d0a8fef4ca73d5045e
           path: source
           persist-credentials: false
 
@@ -83,9 +83,9 @@ jobs:
             'The five modules include Android, JVM, JS/Wasm and supported Apple Native variants.' \
             'snapshot.json is an external provenance receipt, not a runtime library resource.' \
             > "$RUNNER_TEMP/pr77-snapshot-notes.md"
-          gh release create pr77-ca1f3c5-snapshot \
+          gh release create pr77-3caf331-snapshot \
             --repo huajiqaq/latex --target "$SOURCE_SHA" --prerelease \
-            --title 'PR 77 test snapshot ca1f3c5' \
+            --title 'PR 77 test snapshot 3caf331' \
             --notes-file "$RUNNER_TEMP/pr77-snapshot-notes.md" \
             source/build/pr77-snapshot/assets/*
 
@@ -93,7 +93,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: pr77-ca1f3c5-unpublished-maven
+          name: pr77-3caf331-unpublished-maven
           path: source/build/pr77-snapshot/maven/**
           retention-days: 7
 
@@ -101,7 +101,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: pr77-ca1f3c5-snapshot-publications
+          name: pr77-3caf331-snapshot-publications
           path: |
             source/build/pr77-snapshot/assets/**
             source/**/build/publications/**
